@@ -1,0 +1,8 @@
+[package]
+name = "rivora"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+description = "Typed, lazy in-memory query pipelines for Rust."
+
+[dependencies]
