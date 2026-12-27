@@ -78,8 +78,9 @@ stable.
 
 `explain()` currently reports the lazy mode and the number of pending sort
 criteria. `profile()` includes its materialized result and elapsed duration;
-its item counters represent final-pipeline items, not source reads or
-per-stage execution statistics.
+`Profile::traversed_elements` counts items yielded by the final pipeline, not
+raw source reads. Per-stage counts and elapsed time are available through
+`Trace`.
 
 ## Scope Decisions
 

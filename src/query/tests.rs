@@ -66,6 +66,14 @@ fn empty_aggregates_are_well_defined() {
 }
 
 #[test]
+fn profile_counts_final_pipeline_outputs() {
+    let profile = Query::from(1..10).where_(|value| value % 2 == 0).profile();
+
+    assert_eq!(profile.result, vec![2, 4, 6, 8]);
+    assert_eq!(profile.traversed_elements, 4);
+}
+
+#[test]
 fn windows_and_stable_order() {
     let windows = Query::from(vec![1, 2, 3, 4])
         .window(3, 2)

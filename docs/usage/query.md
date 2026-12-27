@@ -35,7 +35,7 @@ Core public types include `Query<T>` (the consuming builder), `Group<K, T>`
 and `Grouped<K, T>` (ordered group results), `Either<L, R>` (heterogeneous
 union items), `QueryError` (invalid operation parameters),
 `QueryExplanation` (a lightweight plan), and `Profile<T>` (a materialized
-result with aggregate counters and elapsed time).
+result with a final-output count and elapsed time).
 
 The [Pipeline guide](pipeline.md) covers reusable `pipe` stages, fallible
 `Result` processing, validation, tracing, lazy chunks, chaining, and sinks.
@@ -210,11 +210,11 @@ batch.
 
 `explain()` returns a lightweight `QueryExplanation` with the current mode and
 number of pending sort criteria. `profile()` consumes the query and returns a
-`Profile<T>` containing the result, duration, and item counts. The current
-`source_elements` and `traversed_elements` counters both count items yielded by
-the final pipeline; they do not count raw source reads or report per-stage
-statistics. Use `trace` from the Pipeline guide to add named observation
-points.
+`Profile<T>` containing the result, duration, and `traversed_elements` count.
+That count is the number of items yielded by the final pipeline; it does not
+count raw source reads or report per-stage statistics. Use `trace` from the
+Pipeline guide to add named observation points and count items at individual
+stages.
 
 ## Execution and Materialization
 

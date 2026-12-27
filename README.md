@@ -59,6 +59,48 @@ let report = Query::from(orders)
 assert_eq!(report, vec![(2, "Bea", 150.0)]);
 ```
 
+The same explicit stages can carry records from validation to an output sink.
+Validation keeps invalid items and their violations separate; accepted items
+continue through filtering and projection before being written:
+
+```rust
+use rivora::{Query, Validator};
+
+struct Reading {
+    id: u32,
+    value: i32,
+}
+
+let validator = Validator::new()
+    .rule(|reading: &Reading| {
+        if reading.id > 0 { Ok(()) } else { Err("id must be positive") }
+    })
+    .rule(|reading: &Reading| {
+        if reading.value >= 0 { Ok(()) } else { Err("value must not be negative") }
+    });
+
+let readings = vec![
+    Reading { id: 1, value: 20 },
+    Reading { id: 2, value: -1 },
+    Reading { id: 3, value: 80 },
+];
+let (valid, rejected) = Query::from(readings)
+    .validate(validator)
+    .split_results();
+
+let mut sink: Vec<(u32, i32)> = Vec::new();
+let written = Query::from(valid)
+    .where_(|reading| reading.value >= 50)
+    .select(|reading| (reading.id, reading.value))
+    .drain_into(&mut sink)
+    .unwrap();
+
+assert_eq!(written, 1);
+assert_eq!(sink, vec![(3, 80)]);
+assert_eq!(rejected.len(), 1);
+assert_eq!(rejected[0].violations, vec!["value must not be negative"]);
+```
+
 Query builders consume themselves as they are chained. Streaming operations
 remain deferred until execution; grouping materializes its input, and equi-joins
 index the right side while streaming the left. Rust's type system makes key

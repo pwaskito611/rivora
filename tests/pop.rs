@@ -37,6 +37,49 @@ fn validation_reports_every_violation() {
 }
 
 #[test]
+fn validated_pipeline_sends_accepted_items_to_sink() {
+    struct Reading {
+        id: u32,
+        value: i32,
+    }
+
+    let validator = Validator::new()
+        .rule(|reading: &Reading| {
+            if reading.id > 0 {
+                Ok(())
+            } else {
+                Err("id must be positive")
+            }
+        })
+        .rule(|reading: &Reading| {
+            if reading.value >= 0 {
+                Ok(())
+            } else {
+                Err("value must not be negative")
+            }
+        });
+
+    let readings = vec![
+        Reading { id: 1, value: 20 },
+        Reading { id: 2, value: -1 },
+        Reading { id: 3, value: 80 },
+    ];
+    let (valid, rejected) = Query::from(readings).validate(validator).split_results();
+
+    let mut sink: Vec<(u32, i32)> = Vec::new();
+    let written = Query::from(valid)
+        .where_(|reading| reading.value >= 50)
+        .select(|reading| (reading.id, reading.value))
+        .drain_into(&mut sink)
+        .unwrap();
+
+    assert_eq!(written, 1);
+    assert_eq!(sink, vec![(3, 80)]);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].violations, vec!["value must not be negative"]);
+}
+
+#[test]
 fn trace_counts_only_pulled_items() {
     let trace = Trace::new();
     let out = Query::from(1..100)

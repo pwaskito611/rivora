@@ -129,14 +129,13 @@ pub struct QueryExplanation {
     pub sort_criteria: usize,
 }
 
-/// Opt-in execution statistics.
+/// Materialized result and elapsed time for one query execution.
 ///
-/// The element counters describe items yielded by the final pipeline, not
-/// raw items consumed from the original source.
+/// `traversed_elements` counts items yielded by the final pipeline, not raw
+/// source reads. Use [`crate::Trace`] for per-stage item counts.
 #[derive(Clone, Debug)]
 pub struct Profile<T> {
     pub result: Vec<T>,
-    pub source_elements: usize,
     pub traversed_elements: usize,
     pub duration: Duration,
 }
@@ -179,7 +178,6 @@ impl<T: 'static> Query<T> {
         let duration = started.elapsed();
         Profile {
             result: output,
-            source_elements: counted,
             traversed_elements: counted,
             duration,
         }
