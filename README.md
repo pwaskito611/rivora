@@ -2,12 +2,25 @@
 
 Rivora is a Rust library for composing typed, in-memory query pipelines.
 
+## Positioning
+
+Rivora is an abstraction layer that encapsulates query-processing complexity
+behind an explicit, approachable API. Its pipeline-oriented design lets
+developers compose processing stages without needing to understand every
+implementation detail. This reduces cognitive load, helps readers understand
+code sooner, and makes software easier for both people and AI agents to read,
+extend, and maintain. Important behavior—such as ownership, ordering,
+materialization, and errors—remains explicit in the API and documentation.
+
 ## Core Features
 
 - Lazy filtering, projection, bounds, and iterator transformations.
 - Hash-based inner, outer, semi, anti, and cross joins.
 - Stable grouping, set operations, ordering, and grouped reductions.
 - Short-circuit terminals, numeric aggregates, windows, and query profiling.
+- Reusable `pipe` stages, fallible pipelines and typed `QueryError` handling,
+  validation, per-stage `trace` points, lazy `chunk` batches, chaining, and
+  sinks.
 - Standard-library only; no runtime dependencies.
 
 ## Example
@@ -47,16 +60,40 @@ assert_eq!(report, vec![(2, "Bea", 150.0)]);
 ```
 
 Query builders consume themselves as they are chained. Streaming operations
-remain deferred until execution; grouping and joins are materialization
-boundaries. Rust's type system makes key equality, ordering, ownership, and
-empty aggregate behavior explicit. See the [Query guide](docs/usage/query.md)
+remain deferred until execution; grouping materializes its input, and equi-joins
+index the right side while streaming the left. Rust's type system makes key
+equality, ordering, ownership, and empty aggregate behavior explicit. See the
+[Query guide](docs/usage/query.md) and [Pipeline guide](docs/usage/pipeline.md)
 for the full API and its Rust-specific semantics.
 
 ## Project Structure
 
 ```text
 src/
-└── lib.rs     Query pipeline, grouped results, and unit tests
+├── lib.rs             Public facade and root re-exports
+├── query/
+│   ├── mod.rs          Query module exports
+│   ├── core.rs         Query and public result types
+│   ├── filtering.rs    Predicates and projection
+│   ├── joining.rs      Join implementations
+│   ├── grouping.rs     Grouping implementations
+│   ├── aggregation.rs  Accumulation and reductions
+│   ├── sorting.rs      Stable ordering
+│   ├── set_ops.rs      Union, intersection, and difference
+│   ├── limiting.rs     Bounds and inspection
+│   ├── pairing.rs      Zip and window operations
+│   ├── terminal.rs     Short-circuit and aggregate terminals
+│   └── tests.rs        Query unit tests
+└── pipeline/
+    ├── mod.rs          Pipeline module exports
+    ├── stage.rs        Reusable pipe stages
+    ├── fallible.rs     Result pipeline operations
+    ├── validate.rs     Validation rules and rejected values
+    ├── observe.rs      Trace points and stage statistics
+    ├── flow.rs         Chunks and source chaining
+    └── sink.rs         Sink destinations
+tests/
+└── pop.rs     Pipeline integration tests
 docs/
 ├── usage/     User-facing guides
 └── technical/ Design and implementation notes
@@ -82,6 +119,7 @@ stable release.
 
 - [Usage documentation](docs/usage/README.md)
 - [Query API guide](docs/usage/query.md)
+- [Pipeline guide](docs/usage/pipeline.md)
 - [Technical documentation](docs/technical/README.md)
 - [Query design](docs/technical/query/query-design.md)
 
