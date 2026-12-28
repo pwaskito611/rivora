@@ -1,9 +1,14 @@
-//! Lazy, owned, in-memory query pipelines.
+//! Lazy, statically-dispatched in-memory query pipelines.
 //!
-//! `Query<T>` is a consuming fluent builder over owned iterators.
+//! `Query<I>` is a consuming fluent builder over any iterator `I`, including
+//! iterators borrowing source data. Use `.boxed()` only when a type-erased
+//! iterator is useful at an API boundary.
 
 mod pipeline;
 mod query;
 
-pub use pipeline::{Rejected, Sink, StageStats, Trace, Validator};
-pub use query::{Either, Group, Grouped, Profile, Query, QueryError, QueryExplanation};
+pub use pipeline::{ApplyRules, Rejected, RuleChain, Sink, StageStats, Trace, Validator};
+pub use query::{
+    Either, Group, GroupWorkspace, Grouped, JoinIndex, KeyedSort, OrderBy, Profile, Query,
+    QueryError, QueryExplanation, SortWorkspace, Sorted, SortedIter, ThenBy,
+};

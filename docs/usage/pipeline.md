@@ -1,6 +1,6 @@
 # Pipeline Features
 
-Rivora's pipeline additions are consuming methods on `Query<T>`. They use
+Rivora's pipeline additions are consuming methods on `Query<I>`. They use
 standard-library iterators and remain lazy unless a terminal operation
 consumes them.
 
@@ -8,14 +8,14 @@ consumes them.
 
 | Implementation area (private module) | Public API | Use it for |
 |---|---|---|
-| `src/pipeline/stage.rs` (`stage`) | `Query::pipe` | Reuse a normal function that transforms one `Query` into another |
+| `src/pipeline/stage.rs` (`stage`) | `Query::pipe`, `Sorted::pipe` | Reuse a function that transforms a query |
 | `src/pipeline/fallible.rs` (`fallible`) | `and_then`, `map_ok`, `map_err`, `try_execute`, `split_results` | Work with `Query<Result<T, E>>` without a second query type |
-| `src/pipeline/validate.rs` (`validate`) | `Validator`, `Rejected`, `Query::validate` | Run every rule and keep all violations for each item |
+| `src/pipeline/validate.rs` (`validate`) | `Validator`, `Rejected`, `Query::validate`, `Sorted::validate` | Run every rule and keep all violations for each item |
 | `src/pipeline/observe.rs` (`observe`) | `Trace`, `StageStats`, `Query::trace` | Count yielded items and measure elapsed pull time at named points |
 | `src/pipeline/flow.rs` (`flow`) | `Query::chunk`, `Query::chain` | Lazily form bounded batches or append a same-typed source |
 | `src/pipeline/sink.rs` (`sink`) | `Sink`, `Query::drain_into` | Send items to a caller-defined destination |
 
-These are extensions to the existing `Query<T>`; they do not add a separate
+These are extensions to the existing iterator-generic `Query<I>`; they do not add a separate
 pipeline or collection type. The implementation modules are private; call the
 methods on `Query` and import public types from `rivora`. All query methods
 consume `self`, so save or reassign the returned query if more operations are
@@ -29,7 +29,7 @@ can be reused with queries of the same input type:
 ```rust
 use rivora::Query;
 
-fn positive(q: Query<i32>) -> Query<i32> {
+fn positive<I: Iterator<Item = i32>>(q: Query<I>) -> Query<impl Iterator<Item = i32>> {
     q.where_(|value| *value > 0)
 }
 
@@ -39,6 +39,21 @@ assert_eq!(result, vec![1, 3]);
 
 Stages are functions; there is no separate stage trait. `pipe` does not
 materialize its input.
+
+`Sorted::pipe` passes a `Query` whose source is the pending sorted iterator.
+The stage accepts a reusable `FnOnce(Query<SortedIter<I, C>>) -> R`, remains lazy
+until consumption, and then materializes the pending sort. Add `then_by`
+criteria directly to `Sorted` before calling `pipe`; crossing from `Sorted`
+into the `Query` stage removes the `Sorted`-specific API, so `then_by` is
+unavailable after the boundary and the stage cannot add sorting criteria.
+
+```rust,compile_fail
+use rivora::Query;
+
+let _ = Query::from([(1, "b"), (1, "a")])
+    .order_by(|row| row.0)
+    .pipe(|query| query.then_by(|row| row.1));
+```
 
 ## Fallible pipelines
 
@@ -79,8 +94,9 @@ assert_eq!(result, Err("invalid item: bad".to_owned()));
 
 ## Validation
 
-`Validator<T, V>` keeps rules in declaration order. Every rule runs for every
-item, and all violations are returned together in `Rejected<T, V>`:
+`Validator<T, V, Rules>` stores a statically-dispatched rule chain in declaration
+order. By default every rule runs for every item, and all violations are
+returned together in `Rejected<T, V>`:
 
 ```rust
 use rivora::{Query, Validator};
@@ -96,14 +112,16 @@ assert_eq!(accepted, vec![2]);
 assert_eq!(rejected[0].violations, vec!["positive", "even"]);
 ```
 
-Validation results use the same `Result` path as other fallible operations.
+Call `.fail_fast()` to stop checking rules as soon as an item is rejected;
+the rejected result then contains only the first violation. Validation results
+use the same `Result` path as other fallible operations.
 The successful side contains the original item; a rejected item is retained
 inside `Rejected.item`, and its `violations` are ordered to match rule
 declaration. A validator with no rules accepts every item.
 
 ## Tracing
 
-`trace(name, &trace)` adds an observation point without changing items.
+`trace(name, &trace)` adds a debug observation point without changing items.
 Cloning `Trace` shares its collector. `Trace::stages()` returns a snapshot in
 declaration order, with each point's yielded-item count and cumulative elapsed
 time spent pulling from it (including upstream work). Only items actually

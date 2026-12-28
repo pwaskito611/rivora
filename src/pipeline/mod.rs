@@ -7,4 +7,4 @@ mod validate;
 
 pub use observe::{StageStats, Trace};
 pub use sink::Sink;
-pub use validate::{Rejected, Validator};
+pub use validate::{ApplyRules, Rejected, RuleChain, Validator};

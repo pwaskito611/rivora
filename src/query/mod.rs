@@ -8,8 +8,15 @@ mod pairing;
 mod set_ops;
 mod sorting;
 mod terminal;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
 
-pub use core::{Either, Group, Grouped, Profile, Query, QueryError, QueryExplanation};
+pub use core::{
+    Either, Group, Grouped, KeyedSort, Profile, Query, QueryError, QueryExplanation, Sorted,
+    SortedIter,
+};
+pub use joining::JoinIndex;
+pub use sorting::{OrderBy, ThenBy};
+pub use workspace::{GroupWorkspace, SortWorkspace};

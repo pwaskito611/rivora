@@ -58,11 +58,11 @@ fn group_and_set_semantics_are_deterministic() {
 
 #[test]
 fn empty_aggregates_are_well_defined() {
-    assert_eq!(Query::<i32>::from(Vec::new()).sum(), None);
-    assert_eq!(Query::<i32>::from(Vec::new()).mean(), None);
-    assert_eq!(Query::<i32>::from(Vec::new()).min(), None);
-    assert_eq!(Query::<i32>::from(Vec::new()).max(), None);
-    assert_eq!(Query::<i32>::from(Vec::new()).fold(7, |a, b| a + b), 7);
+    assert_eq!(Query::from(Vec::<i32>::new()).sum(), None);
+    assert_eq!(Query::from(Vec::<i32>::new()).mean(), None);
+    assert_eq!(Query::from(Vec::<i32>::new()).min(), None);
+    assert_eq!(Query::from(Vec::<i32>::new()).max(), None);
+    assert_eq!(Query::from(Vec::<i32>::new()).fold(7, |a, b| a + b), 7);
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn membership_and_grouped_reductions() {
         .execute();
     assert_eq!(out, vec![("a", 2), ("a", 4)]);
 
-    let folded = Query::from(items).group_fold(|item| item.0, 0, |acc, item| acc + item.1);
+    let folded = Query::from(items).group_fold(|item| item.0, |_| 0, |acc, item| *acc += item.1);
     assert_eq!(folded, vec![("a", 6), ("b", 3)]);
 
     let groups = Query::from(vec![1, 2, 3, 4])

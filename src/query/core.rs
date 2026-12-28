@@ -1,4 +1,4 @@
-use std::any::Any;
+use super::workspace::SortWorkspace;
 use std::cmp::Ordering;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -10,37 +10,29 @@ pub enum Either<L, R> {
     Right(R),
 }
 
-/// A single group produced by [`Query::group_by`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group<K, T> {
     pub key: K,
     pub items: Vec<T>,
 }
 
-/// Materialized groups and their stable first-occurrence order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Grouped<K, T> {
     pub groups: Vec<Group<K, T>>,
 }
 
 impl<K, T> Grouped<K, T> {
-    /// Keep only groups for which the predicate succeeds.
-    pub fn having<F>(mut self, predicate: F) -> Self
+    pub fn having<F>(mut self, mut predicate: F) -> Self
     where
         F: FnMut(&K, &[T]) -> bool,
-        K: 'static,
-        T: 'static,
     {
-        let mut predicate = predicate;
         self.groups.retain(|g| predicate(&g.key, &g.items));
         self
     }
 
-    /// Project every group into a value without changing the key.
     pub fn map_values<U, F>(self, mut projection: F) -> Vec<(K, U)>
     where
         F: FnMut(&K, &[T]) -> U,
-        U: 'static,
     {
         self.groups
             .into_iter()
@@ -54,12 +46,10 @@ impl<K, T> Grouped<K, T> {
     pub fn project<U, F>(self, projection: F) -> Vec<(K, U)>
     where
         F: FnMut(&K, &[T]) -> U,
-        U: 'static,
     {
         self.map_values(projection)
     }
 
-    /// Reduce each group to an accumulator.
     pub fn fold_groups<A, F>(self, initial: A, mut reducer: F) -> Vec<(K, A)>
     where
         A: Clone,
@@ -86,14 +76,6 @@ impl<K, T> Grouped<K, T> {
     }
 }
 
-pub(super) type OwnedIter<T> = Box<dyn Iterator<Item = T>>;
-pub(super) type SortKey<T> = Box<dyn Fn(&T) -> Box<dyn Any> + 'static>;
-pub(super) type SortCompare = Box<dyn Fn(&dyn Any, &dyn Any) -> Ordering + 'static>;
-pub(super) struct SortCriterion<T> {
-    pub(super) key: SortKey<T>,
-    pub(super) compare: SortCompare,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryError {
     InvalidWindowSize { size: usize, step: usize },
@@ -116,23 +98,90 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// A consuming query pipeline over an owned iterator.
-pub struct Query<T> {
-    pub(super) source: OwnedIter<T>,
-    pub(super) sort_criteria: Vec<SortCriterion<T>>,
+/// A consuming, statically-dispatched pipeline over an iterator.
+pub struct Query<I: Iterator> {
+    pub(crate) source: I,
 }
 
-/// Human-readable, lightweight query plan.
+/// A query with stable ordering applied when consumed.
+pub struct Sorted<I: Iterator, C> {
+    pub(crate) source: I,
+    pub(crate) sorter: C,
+}
+
+#[doc(hidden)]
+pub trait KeyedSort<T> {
+    type Key;
+    fn key(&mut self, item: &T) -> Self::Key;
+    fn compare(&self, left: &Self::Key, right: &Self::Key) -> Ordering;
+    fn criteria_count(&self) -> usize {
+        1
+    }
+}
+
+#[doc(hidden)]
+pub struct SortedIter<I: Iterator, C: KeyedSort<I::Item>> {
+    source: Option<I>,
+    sorter: Option<C>,
+    sorted: Option<std::vec::IntoIter<(I::Item, C::Key)>>,
+}
+
+impl<I: Iterator, C: KeyedSort<I::Item>> SortedIter<I, C> {
+    fn new(source: I, sorter: C) -> Self {
+        Self {
+            source: Some(source),
+            sorter: Some(sorter),
+            sorted: None,
+        }
+    }
+
+    fn initialize(&mut self) {
+        if self.sorted.is_some() {
+            return;
+        }
+        let source = self.source.as_mut().expect("sorted source available");
+        let sorter = self.sorter.as_mut().expect("sorted comparator available");
+        let mut keyed: Vec<_> = source
+            .by_ref()
+            .map(|item| {
+                let key = sorter.key(&item);
+                (item, key)
+            })
+            .collect();
+        keyed.sort_by(|(_, left), (_, right)| sorter.compare(left, right));
+        self.sorted = Some(keyed.into_iter());
+        self.source = None;
+        self.sorter = None;
+    }
+}
+
+impl<I: Iterator, C: KeyedSort<I::Item>> Iterator for SortedIter<I, C> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.initialize();
+        self.sorted.as_mut()?.next().map(|(item, _)| item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if let Some(sorted) = &self.sorted {
+            sorted.size_hint()
+        } else if let Some(source) = &self.source {
+            source.size_hint()
+        } else {
+            (0, Some(0))
+        }
+    }
+}
+
+impl<I: Iterator, C: KeyedSort<I::Item>> std::iter::FusedIterator for SortedIter<I, C> {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryExplanation {
     pub mode: &'static str,
     pub sort_criteria: usize,
 }
 
-/// Materialized result and elapsed time for one query execution.
-///
-/// `traversed_elements` counts items yielded by the final pipeline, not raw
-/// source reads. Use [`crate::Trace`] for per-stage item counts.
 #[derive(Clone, Debug)]
 pub struct Profile<T> {
     pub result: Vec<T>,
@@ -140,46 +189,137 @@ pub struct Profile<T> {
     pub duration: Duration,
 }
 
-impl<T: 'static> Query<T> {
-    /// Create a query from any owned or borrowing iterator-backed collection.
-    pub fn from<I>(source: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        I::IntoIter: 'static,
-    {
-        Self {
-            source: Box::new(source.into_iter()),
-            sort_criteria: Vec::new(),
+impl Query<std::iter::Empty<()>> {
+    /// Create a query from any iterator source, including borrowed iterators.
+    pub fn from<S: IntoIterator>(source: S) -> Query<S::IntoIter> {
+        Query {
+            source: source.into_iter(),
         }
     }
-    /// Materialize the pipeline as a `Vec`.
-    pub fn execute(self) -> Vec<T> {
-        self.apply_sort().source.collect()
+}
+
+impl<I: Iterator> Query<I> {
+    /// Collect all remaining items, reserving from the iterator's size hint.
+    pub fn execute(self) -> Vec<I::Item> {
+        let mut output = Vec::with_capacity(self.source.size_hint().0);
+        output.extend(self.source);
+        output
     }
-    /// Return the remaining pipeline as a boxed lazy iterator.
-    pub fn execute_lazy(self) -> OwnedIter<T> {
-        self.apply_sort().source
+
+    /// Append all remaining items to a caller-owned vector.
+    pub fn execute_into(self, output: &mut Vec<I::Item>) {
+        output.reserve(self.source.size_hint().0);
+        output.extend(self.source);
     }
+
+    /// Return the concrete, lazy iterator without collecting or boxing.
+    pub fn execute_lazy(self) -> I {
+        self.source
+    }
+
+    /// Erase the iterator type explicitly. The source and item must be static.
+    pub fn boxed(self) -> Query<Box<dyn Iterator<Item = I::Item> + 'static>>
+    where
+        I: 'static,
+        I::Item: 'static,
+    {
+        Query {
+            source: Box::new(self.source),
+        }
+    }
+
     pub fn explain(&self) -> QueryExplanation {
         QueryExplanation {
             mode: "lazy",
-            sort_criteria: self.sort_criteria.len(),
+            sort_criteria: 0,
         }
     }
-    pub fn profile(mut self) -> Profile<T> {
-        self = self.apply_sort();
+
+    pub fn profile(self) -> Profile<I::Item> {
         let started = Instant::now();
-        let mut counted = 0;
-        let mut output = Vec::new();
-        for item in self.source.by_ref() {
-            counted += 1;
-            output.push(item);
-        }
-        let duration = started.elapsed();
+        let result = self.execute();
+        let traversed_elements = result.len();
         Profile {
-            result: output,
-            traversed_elements: counted,
-            duration,
+            result,
+            traversed_elements,
+            duration: started.elapsed(),
+        }
+    }
+}
+
+impl<I: Iterator, C> Sorted<I, C>
+where
+    C: KeyedSort<I::Item>,
+{
+    pub(crate) fn into_query(self) -> Query<SortedIter<I, C>> {
+        Query::from(self.sorted_iter())
+    }
+
+    fn sorted_iter(self) -> SortedIter<I, C> {
+        SortedIter::new(self.source, self.sorter)
+    }
+
+    pub fn execute(self) -> Vec<I::Item> {
+        let lower = self.source.size_hint().0;
+        let mut output = Vec::with_capacity(lower);
+        output.extend(self.sorted_iter());
+        output
+    }
+
+    pub fn execute_into(self, output: &mut Vec<I::Item>) {
+        output.reserve(self.source.size_hint().0);
+        output.extend(self.sorted_iter());
+    }
+
+    /// Sort into caller-reused keyed storage and append to `output`.
+    pub fn execute_with_workspace(
+        self,
+        workspace: &mut SortWorkspace<I::Item, C::Key>,
+        output: &mut Vec<I::Item>,
+    ) {
+        workspace.clear();
+        workspace.reserve(self.source.size_hint().0);
+        let mut sorter = self.sorter;
+        workspace.entries.extend(self.source.map(|item| {
+            let key = sorter.key(&item);
+            (item, key)
+        }));
+        workspace
+            .entries
+            .sort_by(|(_, left), (_, right)| sorter.compare(left, right));
+        output.extend(workspace.entries.drain(..).map(|(item, _)| item));
+    }
+
+    pub fn execute_lazy(self) -> SortedIter<I, C> {
+        self.sorted_iter()
+    }
+
+    pub fn boxed(self) -> Query<Box<dyn Iterator<Item = I::Item> + 'static>>
+    where
+        I: 'static,
+        I::Item: 'static,
+        C: KeyedSort<I::Item> + 'static,
+    {
+        Query {
+            source: Box::new(self.sorted_iter()),
+        }
+    }
+
+    pub fn explain(&self) -> QueryExplanation {
+        QueryExplanation {
+            mode: "stable-sort",
+            sort_criteria: self.sorter.criteria_count(),
+        }
+    }
+
+    pub fn profile(self) -> Profile<I::Item> {
+        let started = Instant::now();
+        let result = self.execute();
+        let traversed_elements = result.len();
+        Profile {
+            result,
+            traversed_elements,
+            duration: started.elapsed(),
         }
     }
 }

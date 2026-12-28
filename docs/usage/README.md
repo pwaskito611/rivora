@@ -1,8 +1,9 @@
 # Usage
 
-Rivora builds typed, single-use pipelines over owned Rust iterators. Start with
-the Query guide for filtering and shaping data; use the Pipeline guide for
-reusable stages, errors, validation, tracing, batching, and sinks.
+Rivora builds typed, single-use pipelines over any iterator `I`, including
+borrowed iterators. Start with the Query guide for filtering and shaping data;
+use the Pipeline guide for reusable stages, errors, validation, tracing,
+batching, and sinks.
 
 Rivora's role is to provide an explicit abstraction over query processing:
 developers compose readable stages instead of coordinating each iterator and

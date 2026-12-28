@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use crate::Query;
+use crate::{KeyedSort, Query, Sorted};
 
 /// A pipeline destination. Side effects belong here.
 pub trait Sink<T> {
@@ -24,15 +24,25 @@ impl<T> Sink<T> for Vec<T> {
     }
 }
 
-impl<T: 'static> Query<T> {
+impl<I: Iterator> Query<I> {
     /// Write every item to a sink and return the number written.
-    pub fn drain_into<S: Sink<T>>(self, sink: &mut S) -> Result<usize, S::Error> {
+    pub fn drain_into<S: Sink<I::Item>>(self, sink: &mut S) -> Result<usize, S::Error> {
         let mut written = 0;
-        for item in self.execute_lazy() {
+        for item in self.source {
             sink.write(item)?;
             written += 1;
         }
+
         sink.finish()?;
         Ok(written)
+    }
+}
+
+impl<I: Iterator, C> Sorted<I, C>
+where
+    C: KeyedSort<I::Item>,
+{
+    pub fn drain_into<S: Sink<I::Item>>(self, sink: &mut S) -> Result<usize, S::Error> {
+        self.into_query().drain_into(sink)
     }
 }

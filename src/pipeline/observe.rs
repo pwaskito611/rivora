@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::Query;
+use crate::{KeyedSort, Query, Sorted};
 
 /// Statistics collected at a query trace point.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,9 +32,9 @@ impl Trace {
     }
 }
 
-impl<T: 'static> Query<T> {
+impl<I: Iterator> Query<I> {
     /// Record elapsed time and yielded-item counts at this point in the query.
-    pub fn trace(self, name: &'static str, trace: &Trace) -> Query<T> {
+    pub fn trace(self, name: &'static str, trace: &Trace) -> Query<impl Iterator<Item = I::Item>> {
         let stages = Rc::clone(&trace.stages);
         let index = {
             let mut list = stages.borrow_mut();
@@ -45,7 +45,7 @@ impl<T: 'static> Query<T> {
             });
             list.len() - 1
         };
-        let mut source = self.execute_lazy();
+        let mut source = self.source;
         Query::from(std::iter::from_fn(move || {
             let started = Instant::now();
             let item = source.next();
@@ -54,5 +54,14 @@ impl<T: 'static> Query<T> {
             list[index].items += usize::from(item.is_some());
             item
         }))
+    }
+}
+
+impl<I: Iterator, C> Sorted<I, C>
+where
+    C: KeyedSort<I::Item>,
+{
+    pub fn trace(self, name: &'static str, trace: &Trace) -> Query<impl Iterator<Item = I::Item>> {
+        self.into_query().trace(name, trace)
     }
 }

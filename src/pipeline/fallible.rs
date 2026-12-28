@@ -1,48 +1,75 @@
-use crate::Query;
+use crate::{KeyedSort, Query, Sorted};
 
-impl<T: 'static, E: 'static> Query<Result<T, E>> {
-    /// Run a fallible step on `Ok` items; `Err` items pass through.
-    pub fn and_then<U, F>(self, mut step: F) -> Query<Result<U, E>>
+impl<I: Iterator<Item = Result<T, E>>, T, E> Query<I> {
+    pub fn and_then<U, F>(self, mut step: F) -> Query<impl Iterator<Item = Result<U, E>>>
     where
-        U: 'static,
-        F: FnMut(T) -> Result<U, E> + 'static,
+        F: FnMut(T) -> Result<U, E>,
     {
-        self.select(move |item| item.and_then(&mut step))
+        Query::from(self.source.map(move |item| item.and_then(&mut step)))
     }
 
-    /// Project successful values while preserving errors.
-    pub fn map_ok<U, F>(self, mut projection: F) -> Query<Result<U, E>>
+    pub fn map_ok<U, F>(self, mut projection: F) -> Query<impl Iterator<Item = Result<U, E>>>
     where
-        U: 'static,
-        F: FnMut(T) -> U + 'static,
+        F: FnMut(T) -> U,
     {
-        self.select(move |item| item.map(&mut projection))
+        Query::from(self.source.map(move |item| item.map(&mut projection)))
     }
 
-    /// Project errors while preserving successful values.
-    pub fn map_err<G, F>(self, mut projection: F) -> Query<Result<T, G>>
+    pub fn map_err<G, F>(self, mut projection: F) -> Query<impl Iterator<Item = Result<T, G>>>
     where
-        G: 'static,
-        F: FnMut(E) -> G + 'static,
+        F: FnMut(E) -> G,
     {
-        self.select(move |item| item.map_err(&mut projection))
+        Query::from(self.source.map(move |item| item.map_err(&mut projection)))
     }
 
-    /// Collect all values, stopping at the first error.
     pub fn try_execute(self) -> Result<Vec<T>, E> {
-        self.execute_lazy().collect()
+        self.source.collect()
     }
 
-    /// Consume everything, keeping values and errors in source order.
     pub fn split_results(self) -> (Vec<T>, Vec<E>) {
-        let mut values = Vec::new();
+        let (lower, _) = self.source.size_hint();
+        let mut values = Vec::with_capacity(lower);
         let mut errors = Vec::new();
-        for item in self.execute_lazy() {
+        for item in self.source {
             match item {
                 Ok(value) => values.push(value),
                 Err(error) => errors.push(error),
             }
         }
         (values, errors)
+    }
+}
+
+impl<I: Iterator<Item = Result<T, E>>, T, E, C> Sorted<I, C>
+where
+    C: KeyedSort<Result<T, E>>,
+{
+    pub fn and_then<U, F>(self, step: F) -> Query<impl Iterator<Item = Result<U, E>>>
+    where
+        F: FnMut(T) -> Result<U, E>,
+    {
+        self.into_query().and_then(step)
+    }
+
+    pub fn map_ok<U, F>(self, projection: F) -> Query<impl Iterator<Item = Result<U, E>>>
+    where
+        F: FnMut(T) -> U,
+    {
+        self.into_query().map_ok(projection)
+    }
+
+    pub fn map_err<G, F>(self, projection: F) -> Query<impl Iterator<Item = Result<T, G>>>
+    where
+        F: FnMut(E) -> G,
+    {
+        self.into_query().map_err(projection)
+    }
+
+    pub fn try_execute(self) -> Result<Vec<T>, E> {
+        self.into_query().try_execute()
+    }
+
+    pub fn split_results(self) -> (Vec<T>, Vec<E>) {
+        self.into_query().split_results()
     }
 }

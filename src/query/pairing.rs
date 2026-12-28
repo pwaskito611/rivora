@@ -1,56 +1,61 @@
-use super::core::{Query, QueryError};
+use super::core::{KeyedSort, Query, QueryError, Sorted};
 
-impl<T: 'static> Query<T> {
-    pub fn zip<U, I>(self, other: I) -> Query<(T, U)>
+impl<I: Iterator> Query<I> {
+    pub fn zip<U, O>(self, other: O) -> Query<impl Iterator<Item = (I::Item, U)>>
     where
-        U: 'static,
-        I: IntoIterator<Item = U>,
-        I::IntoIter: 'static,
+        O: IntoIterator<Item = U>,
     {
-        self.zip_with(other, |l, r| (l, r))
+        self.zip_with(other, |left, right| (left, right))
     }
-    pub fn zip_with<U, I, V, F>(self, other: I, mut combine: F) -> Query<V>
+
+    pub fn zip_with<U, O, V, F>(self, other: O, mut combine: F) -> Query<impl Iterator<Item = V>>
     where
-        U: 'static,
-        V: 'static,
-        I: IntoIterator<Item = U>,
-        I::IntoIter: 'static,
-        F: FnMut(T, U) -> V + 'static,
+        O: IntoIterator<Item = U>,
+        F: FnMut(I::Item, U) -> V,
     {
-        let this = self.apply_sort();
-        let mut right = other.into_iter();
-        let iter = this
-            .source
-            .filter_map(move |left| right.next().map(|r| combine(left, r)));
-        Query::from(iter)
+        Query {
+            source: self
+                .source
+                .zip(other)
+                .map(move |(left, right)| combine(left, right)),
+        }
     }
-    pub fn flat_map<U, I, F>(self, mapper: F) -> Query<U>
+
+    pub fn flat_map<U, O, F>(self, mapper: F) -> Query<impl Iterator<Item = U>>
     where
-        U: 'static,
-        I: IntoIterator<Item = U> + 'static,
-        F: FnMut(T) -> I + 'static,
+        O: IntoIterator<Item = U>,
+        F: FnMut(I::Item) -> O,
     {
-        Query::from(self.apply_sort().source.flat_map(mapper))
+        Query {
+            source: self.source.flat_map(mapper),
+        }
     }
-    pub fn filter_map<U, F>(self, mapper: F) -> Query<U>
+
+    pub fn filter_map<U, F>(self, mapper: F) -> Query<impl Iterator<Item = U>>
     where
-        U: 'static,
-        F: FnMut(T) -> Option<U> + 'static,
+        F: FnMut(I::Item) -> Option<U>,
     {
-        Query::from(self.apply_sort().source.filter_map(mapper))
+        Query {
+            source: self.source.filter_map(mapper),
+        }
     }
-    pub fn window(self, size: usize, step: usize) -> Result<Query<Vec<T>>, QueryError>
+
+    pub fn window(
+        self,
+        size: usize,
+        step: usize,
+    ) -> Result<Query<impl Iterator<Item = Vec<I::Item>>>, QueryError>
     where
-        T: Clone,
+        I::Item: Clone,
     {
         if size == 0 || step == 0 {
             return Err(QueryError::InvalidWindowSize { size, step });
         }
-        let mut source = self.apply_sort().source;
-        let mut state: Option<std::vec::IntoIter<Vec<T>>> = None;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let items: Vec<T> = source.by_ref().collect();
+        let mut source = self.source;
+        let mut windows = None;
+        Ok(Query::from(std::iter::from_fn(move || {
+            if windows.is_none() {
+                let items: Vec<I::Item> = source.by_ref().collect();
                 let mut out = Vec::new();
                 let mut start = 0usize;
                 while let Some(end) = start.checked_add(size) {
@@ -63,10 +68,81 @@ impl<T: 'static> Query<T> {
                         None => break,
                     }
                 }
-                state = Some(out.into_iter());
+                windows = Some(out.into_iter());
             }
-            state.as_mut()?.next()
-        });
-        Ok(Query::from(iter))
+            windows.as_mut()?.next()
+        })))
+    }
+}
+
+impl Query<std::iter::Empty<()>> {
+    /// Borrow full-size windows directly from a slice without copying.
+    pub fn slice_windows<T>(
+        slice: &[T],
+        size: usize,
+        step: usize,
+    ) -> Result<Query<impl Iterator<Item = &[T]>>, QueryError> {
+        if size == 0 || step == 0 {
+            return Err(QueryError::InvalidWindowSize { size, step });
+        }
+
+        Ok(Query::from(slice.windows(size).step_by(step)))
+    }
+
+    /// Borrow chunks directly from a slice without copying.
+    pub fn slice_chunks<T>(
+        slice: &[T],
+        size: usize,
+    ) -> Result<Query<impl Iterator<Item = &[T]>>, QueryError> {
+        if size == 0 {
+            return Err(QueryError::InvalidChunkSize { size });
+        }
+        Ok(Query::from(slice.chunks(size)))
+    }
+}
+
+impl<I: Iterator, C> Sorted<I, C>
+where
+    C: KeyedSort<I::Item>,
+{
+    pub fn zip<U, O>(self, other: O) -> Query<impl Iterator<Item = (I::Item, U)>>
+    where
+        O: IntoIterator<Item = U>,
+    {
+        self.into_query().zip(other)
+    }
+
+    pub fn zip_with<U, O, V, F>(self, other: O, combine: F) -> Query<impl Iterator<Item = V>>
+    where
+        O: IntoIterator<Item = U>,
+        F: FnMut(I::Item, U) -> V,
+    {
+        self.into_query().zip_with(other, combine)
+    }
+
+    pub fn flat_map<U, O, F>(self, mapper: F) -> Query<impl Iterator<Item = U>>
+    where
+        O: IntoIterator<Item = U>,
+        F: FnMut(I::Item) -> O,
+    {
+        self.into_query().flat_map(mapper)
+    }
+
+    pub fn filter_map<U, F>(self, mapper: F) -> Query<impl Iterator<Item = U>>
+    where
+        F: FnMut(I::Item) -> Option<U>,
+    {
+        self.into_query().filter_map(mapper)
+    }
+
+    pub fn window(
+        self,
+        size: usize,
+        step: usize,
+    ) -> Result<Query<impl Iterator<Item = Vec<I::Item>>>, QueryError>
+    where
+        I::Item: Clone,
+    {
+        self.into_query().window(size, step)
     }
 }

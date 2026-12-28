@@ -1,397 +1,805 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 
-use super::core::Query;
+use super::core::{KeyedSort, Query, Sorted};
 
-impl<T: 'static> Query<T> {
-    /// Cross join, yielding `(left, right)` pairs in left-then-right order.
-    pub fn cross_join<U>(self, other: impl IntoIterator<Item = U> + 'static) -> Query<(T, U)>
-    where
-        T: Clone,
-        U: Clone + 'static,
-    {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut state: Option<std::vec::IntoIter<(T, U)>> = None;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let right_items: Vec<U> = right.by_ref().collect();
-                let mut out = Vec::new();
-                for left_item in left.by_ref() {
-                    for right_item in &right_items {
-                        out.push((left_item.clone(), right_item.clone()));
-                    }
-                }
-                state = Some(out.into_iter());
-            }
-            state.as_mut()?.next()
-        });
-        Query::from(iter)
+struct Node<T> {
+    item: T,
+    next: Option<usize>,
+}
+
+/// Reusable right-side equi-join index. Probes borrow stored rows and allocate
+/// nothing; `write_matches` appends to a caller-provisioned output buffer.
+pub struct JoinIndex<K, T, S = std::collections::hash_map::RandomState> {
+    nodes: Vec<Node<T>>,
+    lookup: HashMap<K, (usize, usize), S>,
+}
+
+impl<K: Eq + Hash, T> JoinIndex<K, T> {
+    pub fn new() -> Self {
+        Self::with_hasher(std::collections::hash_map::RandomState::new())
     }
-    /// Cross join with a caller-provided combination function.
-    pub fn cross_join_with<U, V, F>(
-        self,
-        other: impl IntoIterator<Item = U> + 'static,
-        combine: F,
-    ) -> Query<V>
-    where
-        T: Clone,
-        U: Clone + 'static,
-        V: 'static,
-        F: FnMut(T, U) -> V + 'static,
-    {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut state: Option<std::vec::IntoIter<V>> = None;
-        let mut combine = combine;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let right_items: Vec<U> = right.by_ref().collect();
-                let mut out = Vec::new();
-                for left_item in left.by_ref() {
-                    for right_item in &right_items {
-                        out.push(combine(left_item.clone(), right_item.clone()));
-                    }
-                }
-                state = Some(out.into_iter());
-            }
-            state.as_mut()?.next()
-        });
-        Query::from(iter)
+}
+
+impl<K: Eq + Hash, T, S: std::hash::BuildHasher> JoinIndex<K, T, S> {
+    pub fn with_hasher(hasher: S) -> Self {
+        Self {
+            nodes: Vec::new(),
+            lookup: HashMap::with_hasher(hasher),
+        }
     }
-    /// Inner equi-join, preserving left and right duplicate order.
-    pub fn inner_join<U, K, LF, RF>(
-        self,
-        other: impl IntoIterator<Item = U> + 'static,
-        left_key: LF,
-        right_key: RF,
-    ) -> Query<(T, U)>
+
+    pub fn insert(&mut self, key: K, item: T) {
+        let index = self.nodes.len();
+        self.nodes.push(Node { item, next: None });
+        if let Some((head, tail)) = self.lookup.get_mut(&key) {
+            self.nodes[*tail].next = Some(index);
+            *tail = index;
+            let _ = head;
+        } else {
+            self.lookup.insert(key, (index, index));
+        }
+    }
+
+    /// Build an index once, preserving insertion order among equal keys.
+    pub fn from_iter<I, F>(rows: I, mut key: F) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        F: FnMut(&T) -> K,
+        S: Default,
+    {
+        let rows = rows.into_iter();
+        let (lower, _) = rows.size_hint();
+        let mut index = Self::with_hasher(S::default());
+        index.reserve(lower);
+        for item in rows {
+            index.insert(key(&item), item);
+        }
+        index
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.nodes.reserve(additional);
+        self.lookup.reserve(additional);
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.lookup.clear();
+    }
+
+    pub fn probe<'a>(&'a self, key: &K) -> JoinProbe<'a, T> {
+        JoinProbe {
+            nodes: &self.nodes,
+            next: self.lookup.get(key).map(|(head, _)| *head),
+        }
+    }
+
+    fn first_index(&self, key: &K) -> Option<usize> {
+        self.lookup.get(key).map(|(head, _)| *head)
+    }
+
+    fn node(&self, index: usize) -> &Node<T> {
+        &self.nodes[index]
+    }
+
+    fn node_mut(&mut self, index: usize) -> &mut Node<T> {
+        &mut self.nodes[index]
+    }
+
+    fn nodes_len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn write_matches<'a>(&'a self, key: &K, output: &mut Vec<&'a T>) {
+        output.extend(self.probe(key));
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+impl<K: Eq + Hash, T> Default for JoinIndex<K, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct JoinProbe<'a, T> {
+    nodes: &'a [Node<T>],
+    next: Option<usize>,
+}
+
+impl<'a, T> Iterator for JoinProbe<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.next?;
+        let node = &self.nodes[index];
+        self.next = node.next;
+        Some(&node.item)
+    }
+}
+
+impl<I: Iterator<Item = T>, T> Query<I> {
+    pub fn cross_join<U, O>(self, other: O) -> Query<impl Iterator<Item = (T, U)>>
     where
         T: Clone,
-        U: Clone + 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        U: Clone,
+        O: IntoIterator<Item = U>,
     {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut left_key = left_key;
-        let mut right_key = right_key;
-        let mut index: Option<HashMap<K, Vec<U>>> = None;
-        let mut pending: Option<(T, K, usize)> = None;
-        let iter = std::iter::from_fn(move || {
+        let mut left = self.source;
+        let mut right = Some(other.into_iter());
+        let mut right_rows: Option<Vec<U>> = None;
+        let mut active: Option<T> = None;
+        let mut position = 0usize;
+        Query::from(std::iter::from_fn(move || {
+            if right_rows.is_none() {
+                let iter = right.take().unwrap();
+                right_rows = Some(iter.collect());
+            }
+
+            let rows = right_rows.as_ref().unwrap();
+            loop {
+                if let Some(item) = active.as_ref()
+                    && let Some(other) = rows.get(position)
+                {
+                    position += 1;
+                    return Some((item.clone(), other.clone()));
+                }
+                active = Some(left.next()?);
+                position = 0;
+            }
+        }))
+    }
+
+    pub fn cross_join_with<U, O, V, F>(
+        self,
+        other: O,
+        mut combine: F,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        O: IntoIterator<Item = U>,
+        F: FnMut(T, U) -> V,
+    {
+        self.cross_join(other).select(move |(l, r)| combine(l, r))
+    }
+
+    pub fn inner_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        mut left_key: LF,
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = (T, U)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        let mut left = self.source;
+        let mut right = Some(other.into_iter());
+        let mut index: Option<JoinIndex<K, U>> = None;
+        let mut pending: Option<(T, Option<usize>)> = None;
+        Query::from(std::iter::from_fn(move || {
             let index = index.get_or_insert_with(|| {
-                let mut built: HashMap<K, Vec<U>> = HashMap::new();
-                for item in right.by_ref() {
-                    built.entry(right_key(&item)).or_default().push(item);
+                let iter = right.take().unwrap();
+                let (lower, _) = iter.size_hint();
+                let mut built = JoinIndex::new();
+                built.reserve(lower);
+                for item in iter {
+                    built.insert(right_key(&item), item);
                 }
                 built
             });
             loop {
-                if let Some((item, key, right_index)) = pending.take()
-                    && let Some(right_item) =
-                        index.get(&key).and_then(|matches| matches.get(right_index))
-                {
-                    let pair = (item.clone(), right_item.clone());
-                    pending = Some((item, key, right_index + 1));
-                    return Some(pair);
+                if let Some((item, Some(position))) = pending.take() {
+                    let node = index.node(position);
+                    pending = Some((item.clone(), node.next));
+                    return Some((item, node.item.clone()));
                 }
                 let item = left.next()?;
                 let key = left_key(&item);
-                if index.get(&key).is_some_and(|matches| !matches.is_empty()) {
-                    pending = Some((item, key, 0));
+                if let Some(position) = index.first_index(&key) {
+                    pending = Some((item, Some(position)));
                 }
             }
-        });
-        Query::from(iter)
+        }))
     }
-    pub fn inner_join_with<U, V, K, LF, RF, C>(
+
+    pub fn inner_join_index<'a, U, K, S, LF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        index: &'a JoinIndex<K, U, S>,
+        mut key: LF,
+    ) -> Query<impl Iterator<Item = (T, &'a U)> + 'a>
+    where
+        K: Hash + Eq,
+        S: std::hash::BuildHasher,
+        LF: FnMut(&I::Item) -> K + 'a,
+        I: 'a,
+        I::Item: Clone + 'a,
+        U: 'a,
+    {
+        let mut left = self.source;
+        let mut active: Option<(T, JoinProbe<'a, U>)> = None;
+        Query::from(std::iter::from_fn(move || {
+            loop {
+                if let Some((item, matches)) = active.as_mut()
+                    && let Some(other) = matches.next()
+                {
+                    return Some((item.clone(), other));
+                }
+                let item = left.next()?;
+                let key = key(&item);
+                active = Some((item, index.probe(&key)));
+            }
+        }))
+    }
+
+    pub fn join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = (T, U)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.inner_join(other, left_key, right_key)
+    }
+
+    pub fn inner_join_with<U, K, O, LF, RF, C, V>(
+        self,
+        other: O,
         left_key: LF,
         right_key: RF,
         mut combine: C,
-    ) -> Query<V>
+    ) -> Query<impl Iterator<Item = V>>
     where
         T: Clone,
-        U: Clone + 'static,
-        V: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
-        C: FnMut(T, U) -> V + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        C: FnMut(T, U) -> V,
     {
-        let joined = self.inner_join(other, left_key, right_key);
-        joined.select(move |(l, r)| combine(l, r))
+        self.inner_join(other, left_key, right_key)
+            .select(move |(l, r)| combine(l, r))
     }
-    pub fn left_join<U, K, LF, RF>(
+
+    pub fn left_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
-        left_key: LF,
-        right_key: RF,
-    ) -> Query<(T, Option<U>)>
+        other: O,
+        mut left_key: LF,
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = (T, Option<U>)>>
     where
         T: Clone,
-        U: Clone + 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut left_key = left_key;
-        let mut right_key = right_key;
-        let mut state: Option<std::vec::IntoIter<(T, Option<U>)>> = None;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let right_items: Vec<U> = right.by_ref().collect();
-                let mut index: HashMap<K, Vec<U>> = HashMap::new();
-                for item in right_items {
-                    let key = right_key(&item);
-                    index.entry(key).or_default().push(item);
+        let mut left = self.source;
+        let mut right = Some(other.into_iter());
+        let mut index: Option<JoinIndex<K, U>> = None;
+        let mut pending: Option<(T, Option<usize>)> = None;
+        Query::from(std::iter::from_fn(move || {
+            let index = index.get_or_insert_with(|| {
+                let rows = right.take().unwrap();
+                let (lower, _) = rows.size_hint();
+                let mut built = JoinIndex::new();
+                built.reserve(lower);
+                for row in rows {
+                    built.insert(right_key(&row), row);
                 }
-                let mut out = Vec::new();
-                for item in left.by_ref() {
-                    match index.get(&left_key(&item)) {
-                        Some(matches) => {
-                            for r in matches {
-                                out.push((item.clone(), Some(r.clone())));
-                            }
-                        }
-                        None => out.push((item.clone(), None)),
-                    }
+                built
+            });
+            loop {
+                if let Some((item, Some(position))) = pending.take() {
+                    let node = index.node(position);
+                    pending = Some((item.clone(), node.next));
+                    return Some((item, Some(node.item.clone())));
                 }
-                state = Some(out.into_iter());
+                let item = left.next()?;
+                let key = left_key(&item);
+                if let Some(position) = index.first_index(&key) {
+                    pending = Some((item, Some(position)));
+                } else {
+                    return Some((item, None));
+                }
             }
-            state.as_mut()?.next()
-        });
-        Query::from(iter)
+        }))
     }
-    pub fn left_join_with<U, V, K, LF, RF, C>(
+
+    pub fn left_join_with<U, K, O, LF, RF, C, V>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         left_key: LF,
         right_key: RF,
         mut combine: C,
-    ) -> Query<V>
+    ) -> Query<impl Iterator<Item = V>>
     where
         T: Clone,
-        U: Clone + 'static,
-        V: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
-        C: FnMut(T, Option<U>) -> V + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        C: FnMut(T, Option<U>) -> V,
     {
         self.left_join(other, left_key, right_key)
             .select(move |(l, r)| combine(l, r))
     }
-    pub fn right_join<U, K, LF, RF>(
+
+    pub fn right_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
-        left_key: LF,
-        right_key: RF,
-    ) -> Query<(Option<T>, U)>
+        other: O,
+        mut left_key: LF,
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = (Option<T>, U)>>
     where
         T: Clone,
-        U: Clone + 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut left_key = left_key;
-        let mut right_key = right_key;
-        let mut state: Option<std::vec::IntoIter<(Option<T>, U)>> = None;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let left_items: Vec<T> = left.by_ref().collect();
-                let mut index: HashMap<K, Vec<T>> = HashMap::new();
-                for item in left_items {
-                    let key = left_key(&item);
-                    index.entry(key).or_default().push(item);
+        let mut left = Some(self.source);
+        let mut right = Some(other.into_iter());
+        let mut index: Option<JoinIndex<K, T>> = None;
+        let mut pending: Option<(U, Option<usize>, bool)> = None;
+        Query::from(std::iter::from_fn(move || {
+            let index = index.get_or_insert_with(|| {
+                let rows = left.take().unwrap();
+                let (lower, _) = rows.size_hint();
+                let mut built = JoinIndex::new();
+                built.reserve(lower);
+                for row in rows {
+                    built.insert(left_key(&row), row);
                 }
-                let mut out = Vec::new();
-                for r in right.by_ref() {
-                    match index.get(&right_key(&r)) {
-                        Some(matches) => {
-                            for l in matches {
-                                out.push((Some(l.clone()), r.clone()));
-                            }
+                built
+            });
+            loop {
+                if let Some((row, position, unmatched)) = pending.take() {
+                    match position {
+                        Some(position) => {
+                            let node = index.node(position);
+                            pending = Some((row.clone(), node.next, false));
+                            return Some((Some(node.item.clone()), row));
                         }
-                        None => out.push((None, r.clone())),
+                        None if unmatched => return Some((None, row)),
+                        None => {}
                     }
                 }
-                state = Some(out.into_iter());
+                let row = right.as_mut()?.next()?;
+                let key = right_key(&row);
+                if let Some(position) = index.first_index(&key) {
+                    pending = Some((row, Some(position), false));
+                } else {
+                    pending = Some((row, None, true));
+                }
             }
-            state.as_mut()?.next()
-        });
-        Query::from(iter)
+        }))
     }
-    pub fn right_join_with<U, V, K, LF, RF, C>(
+
+    pub fn right_join_with<U, K, O, LF, RF, C, V>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         left_key: LF,
         right_key: RF,
         mut combine: C,
-    ) -> Query<V>
+    ) -> Query<impl Iterator<Item = V>>
     where
         T: Clone,
-        U: Clone + 'static,
-        V: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
-        C: FnMut(Option<T>, U) -> V + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        C: FnMut(Option<T>, U) -> V,
     {
         self.right_join(other, left_key, right_key)
             .select(move |(l, r)| combine(l, r))
     }
-    pub fn full_join<U, K, LF, RF>(
+
+    pub fn full_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
-        left_key: LF,
-        right_key: RF,
-    ) -> Query<(Option<T>, Option<U>)>
+        other: O,
+        mut left_key: LF,
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = (Option<T>, Option<U>)>>
     where
         T: Clone,
-        U: Clone + 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        let this = self.apply_sort();
-        let mut left = this.source;
-        let mut right = other.into_iter();
-        let mut left_key = left_key;
-        let mut right_key = right_key;
-        let mut state: Option<std::vec::IntoIter<(Option<T>, Option<U>)>> = None;
-        let iter = std::iter::from_fn(move || {
-            if state.is_none() {
-                let left_items: Vec<T> = left.by_ref().collect();
-                let right_items: Vec<U> = right.by_ref().collect();
-                let mut right_index: HashMap<K, Vec<(usize, U)>> = HashMap::new();
-                for (i, r) in right_items.iter().enumerate() {
-                    right_index
-                        .entry(right_key(r))
-                        .or_default()
-                        .push((i, r.clone()));
+        let mut left = Some(self.source);
+        let mut right = Some(other.into_iter());
+        let mut index: Option<JoinIndex<K, (Option<U>, bool)>> = None;
+        let mut initialized = false;
+        let mut pending: Option<(T, Option<usize>)> = None;
+        let mut right_position = 0usize;
+        let mut left_finished = false;
+        Query::from(std::iter::from_fn(move || {
+            if !initialized {
+                let rows = right.take().unwrap();
+                let (lower, _) = rows.size_hint();
+                let mut by_key = JoinIndex::new();
+                by_key.reserve(lower);
+                for row in rows {
+                    by_key.insert(right_key(&row), (Some(row), false));
                 }
-                let mut emitted_right = vec![false; right_items.len()];
-                let mut out = Vec::new();
-                for l in &left_items {
-                    if let Some(matches) = right_index.get(&left_key(l)) {
-                        for (i, r) in matches {
-                            emitted_right[*i] = true;
-                            out.push((Some(l.clone()), Some(r.clone())));
-                        }
-                    } else {
-                        out.push((Some(l.clone()), None));
-                    }
-                }
-                for (i, r) in right_items.into_iter().enumerate() {
-                    if !emitted_right[i] {
-                        out.push((None, Some(r)));
-                    }
-                }
-                state = Some(out.into_iter());
+                index = Some(by_key);
+                initialized = true;
             }
-            state.as_mut()?.next()
-        });
-        Query::from(iter)
+            loop {
+                if let Some((item, Some(position))) = pending.take() {
+                    let index = index.as_mut().unwrap();
+                    let node = index.node_mut(position);
+                    node.item.1 = true;
+                    let row = node.item.0.as_ref().unwrap().clone();
+                    let next = node.next;
+                    pending = Some((item.clone(), next));
+                    return Some((Some(item), Some(row)));
+                }
+                if !left_finished {
+                    if let Some(item) = left.as_mut().unwrap().next() {
+                        let key = left_key(&item);
+                        if let Some(position) = index.as_ref().unwrap().first_index(&key) {
+                            pending = Some((item, Some(position)));
+                        } else {
+                            return Some((Some(item), None));
+                        }
+                        continue;
+                    }
+                    left_finished = true;
+                    left = None;
+                }
+                while right_position < index.as_ref().unwrap().nodes_len() {
+                    let current = right_position;
+                    right_position += 1;
+                    let node = index.as_mut().unwrap().node_mut(current);
+                    if !node.item.1 {
+                        return Some((None, node.item.0.take()));
+                    }
+                }
+                return None;
+            }
+        }))
     }
-    pub fn full_join_with<U, V, K, LF, RF, C>(
+
+    pub fn full_join_with<U, K, O, LF, RF, C, V>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         left_key: LF,
         right_key: RF,
         mut combine: C,
-    ) -> Query<V>
+    ) -> Query<impl Iterator<Item = V>>
     where
         T: Clone,
-        U: Clone + 'static,
-        V: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
-        C: FnMut(Option<T>, Option<U>) -> V + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        C: FnMut(Option<T>, Option<U>) -> V,
     {
         self.full_join(other, left_key, right_key)
             .select(move |(l, r)| combine(l, r))
     }
-    pub fn semi_join<U, K, LF, RF>(
+
+    pub fn semi_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         mut left_key: LF,
-        right_key: RF,
-    ) -> Self
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = T>>
     where
-        U: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        let this = self.apply_sort();
-        let mut right = other.into_iter();
-        let mut right_key = right_key;
-        let mut keys: Option<HashSet<K>> = None;
-        Self {
-            source: Box::new(this.source.filter(move |l| {
-                if keys.is_none() {
-                    keys = Some(right.by_ref().map(|r| right_key(&r)).collect());
+        let mut right = Some(other.into_iter());
+        let mut keys = None;
+        Query::from(self.source.filter(move |l| {
+            if keys.is_none() {
+                let iter = right.take().unwrap();
+                let mut set = HashMap::new();
+                for row in iter {
+                    set.insert(right_key(&row), ());
                 }
-                keys.as_ref()
-                    .is_some_and(|keys| keys.contains(&left_key(l)))
-            })),
-            sort_criteria: this.sort_criteria,
-        }
+                keys = Some(set);
+            }
+            keys.as_ref()
+                .is_some_and(|set: &HashMap<K, ()>| set.contains_key(&left_key(l)))
+        }))
     }
-    pub fn anti_join<U, K, LF, RF>(
+
+    pub fn anti_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         mut left_key: LF,
-        right_key: RF,
-    ) -> Self
+        mut right_key: RF,
+    ) -> Query<impl Iterator<Item = T>>
     where
-        U: 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        let this = self.apply_sort();
-        let mut right = other.into_iter();
-        let mut right_key = right_key;
-        let mut keys: Option<HashSet<K>> = None;
-        Self {
-            source: Box::new(this.source.filter(move |l| {
-                if keys.is_none() {
-                    keys = Some(right.by_ref().map(|r| right_key(&r)).collect());
+        let mut right = Some(other.into_iter());
+        let mut keys = None;
+        Query::from(self.source.filter(move |l| {
+            if keys.is_none() {
+                let iter = right.take().unwrap();
+                let mut set = HashMap::new();
+                for row in iter {
+                    set.insert(right_key(&row), ());
                 }
-                keys.as_ref()
-                    .is_some_and(|keys| !keys.contains(&left_key(l)))
-            })),
-            sort_criteria: this.sort_criteria,
-        }
+                keys = Some(set);
+            }
+            keys.as_ref()
+                .is_some_and(|set: &HashMap<K, ()>| !set.contains_key(&left_key(l)))
+        }))
     }
-    pub fn join<U, K, LF, RF>(
+}
+
+impl<I: Iterator<Item = T>, T, C> Sorted<I, C>
+where
+    C: KeyedSort<T>,
+{
+    pub fn inner_join<U, K, O, LF, RF>(
         self,
-        other: impl IntoIterator<Item = U> + 'static,
+        other: O,
         left_key: LF,
         right_key: RF,
-    ) -> Query<(T, U)>
+    ) -> Query<impl Iterator<Item = (T, U)>>
     where
         T: Clone,
-        U: Clone + 'static,
-        K: Hash + Eq + Clone + 'static,
-        LF: FnMut(&T) -> K + 'static,
-        RF: FnMut(&U) -> K + 'static,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
     {
-        self.inner_join(other, left_key, right_key)
+        self.into_query().inner_join(other, left_key, right_key)
+    }
+
+    pub fn join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = (T, U)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().join(other, left_key, right_key)
+    }
+
+    pub fn inner_join_index<'a, U, K, S, LF>(
+        self,
+        index: &'a JoinIndex<K, U, S>,
+        key: LF,
+    ) -> Query<impl Iterator<Item = (T, &'a U)> + 'a>
+    where
+        K: Hash + Eq,
+        S: std::hash::BuildHasher,
+        LF: FnMut(&T) -> K + 'a,
+        I: 'a,
+        C: 'a,
+        T: Clone + 'a,
+        U: 'a,
+    {
+        self.into_query().inner_join_index(index, key)
+    }
+
+    pub fn inner_join_with<U, K, O, LF, RF, CB, V>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+        combine: CB,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        CB: FnMut(T, U) -> V,
+    {
+        self.into_query()
+            .inner_join_with(other, left_key, right_key, combine)
+    }
+
+    pub fn left_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = (T, Option<U>)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().left_join(other, left_key, right_key)
+    }
+
+    pub fn left_join_with<U, K, O, LF, RF, CB, V>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+        combine: CB,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        CB: FnMut(T, Option<U>) -> V,
+    {
+        self.into_query()
+            .left_join_with(other, left_key, right_key, combine)
+    }
+
+    pub fn right_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = (Option<T>, U)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().right_join(other, left_key, right_key)
+    }
+
+    pub fn right_join_with<U, K, O, LF, RF, CB, V>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+        combine: CB,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        CB: FnMut(Option<T>, U) -> V,
+    {
+        self.into_query()
+            .right_join_with(other, left_key, right_key, combine)
+    }
+
+    pub fn full_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = (Option<T>, Option<U>)>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().full_join(other, left_key, right_key)
+    }
+
+    pub fn full_join_with<U, K, O, LF, RF, CB, V>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+        combine: CB,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+        CB: FnMut(Option<T>, Option<U>) -> V,
+    {
+        self.into_query()
+            .full_join_with(other, left_key, right_key, combine)
+    }
+
+    pub fn semi_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = T>>
+    where
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().semi_join(other, left_key, right_key)
+    }
+
+    pub fn anti_join<U, K, O, LF, RF>(
+        self,
+        other: O,
+        left_key: LF,
+        right_key: RF,
+    ) -> Query<impl Iterator<Item = T>>
+    where
+        K: Hash + Eq,
+        O: IntoIterator<Item = U>,
+        LF: FnMut(&T) -> K,
+        RF: FnMut(&U) -> K,
+    {
+        self.into_query().anti_join(other, left_key, right_key)
+    }
+
+    pub fn cross_join<U, O>(self, other: O) -> Query<impl Iterator<Item = (T, U)>>
+    where
+        T: Clone,
+        U: Clone,
+        O: IntoIterator<Item = U>,
+    {
+        self.into_query().cross_join(other)
+    }
+
+    pub fn cross_join_with<U, O, V, CB>(
+        self,
+        other: O,
+        combine: CB,
+    ) -> Query<impl Iterator<Item = V>>
+    where
+        T: Clone,
+        U: Clone,
+        O: IntoIterator<Item = U>,
+        CB: FnMut(T, U) -> V,
+    {
+        self.into_query().cross_join_with(other, combine)
     }
 }

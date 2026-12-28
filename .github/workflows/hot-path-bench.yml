@@ -1,0 +1,34 @@
+name: Hot-path benchmarks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 7 * * 1"
+
+jobs:
+  criterion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run calibrated Criterion comparisons
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo bench --bench hot_paths -- --sample-size 10 --warm-up-time 1 --measurement-time 1 2>&1 | tee benchmark-report.txt
+          {
+            echo '## Hot-path benchmark summary'
+            echo 'Criterion output is a calibration report; no absolute latency threshold is imposed.'
+            echo '```text'
+            cat benchmark-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hot-path-criterion
+          path: |
+            benchmark-report.txt
+            target/criterion

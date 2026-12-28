@@ -1,92 +1,110 @@
 # Query Module Design
 
-`Query<T>` is an owned, consuming pipeline over boxed Rust iterators. The
-current item type is represented by `T`; projection changes it to `U` at
-compile time. The query module has no dependency on a collection framework.
+`Query<I: Iterator>` is a consuming, statically-dispatched in-memory pipeline.
+The item type is `I::Item`; source iterators, values, and closures may borrow
+data. `.boxed()` is an explicit, optional type-erasure boundary.
 
-## Positioning and Design Goals
+## Architecture
 
-Rivora is an abstraction layer around the mechanics of composing in-memory
-query operations. Callers describe a pipeline through explicit, typed stages
-instead of managing the internal iterator composition themselves. This keeps
-ordinary data-processing code focused on intent, reduces cognitive load, and
-helps both human developers and AI agents read, extend, and maintain a
-pipeline.
+The public library entry point is `src/lib.rs`. Core operations are split
+across `src/query/`: `core.rs` defines `Query`, `Sorted`, and common result
+types; filtering, limiting, sorting, joining, grouping, aggregation, set,
+pairing, and terminal operations live in focused modules. `src/pipeline/`
+contains reusable stages, validation, fallible operations, trace, and sinks.
+All runtime code uses the standard library.
 
-The abstraction is deliberately not opaque: ownership, callback inputs,
-ordering, materialization boundaries, key constraints, and typed errors are
-documented as part of the API. Internal implementation may be reorganized
-without requiring callers to depend on private module paths.
+Ordinary operators compose concrete iterator adaptors and return
+`Query<impl Iterator<...>>`; they do not allocate or box pipeline stages.
+`Sorted<I, C>` is separate from `Query<I>` so unsorted queries carry no sort
+state. The typed sorting strategy caches each criterion's key once per input
+item and compares the nested keys in a single stable sort.
 
-## Implementation Layout
+## Laziness, materialization, and costs
 
-The public library entry point is `src/lib.rs`. It declares the private
-`query` and `pipeline` modules and re-exports their public types from the crate
-root. The core query implementation is split across `src/query/`:
+The source is single-use. Filter, projection, bounds, take/drop, flat-map,
+filter-map, zip, tap, membership predicates, distinct, union, and semi/anti
+joins are lazy. Ordinary filter/map/take composition adds no heap allocation;
+collecting output necessarily allocates unless the caller reuses storage with
+`execute_into`.
 
-- `core.rs` defines `Query<T>` and the public core types.
-- `filtering.rs`, `limiting.rs`, and `sorting.rs` implement streaming
-  filtering, bounds, and ordering.
-- `joining.rs`, `grouping.rs`, `aggregation.rs`, `set_ops.rs`, `pairing.rs`,
-  and `terminal.rs` implement the corresponding focused operation domains.
-- `mod.rs` re-exports the core types within the private query module.
+| Operation | Execution behavior | Typical complexity and extra storage |
+|---|---|---|
+| Filter/map/flat-map/zip/take | Lazy iterator composition | O(n) traversal; no pipeline allocation |
+| `execute` / `execute_into` | Consumes source | O(n); output vector; `execute` reserves from size hint |
+| Stable sorting | Deferred full materialization; cached keys; one sort | O(n log n), O(n) items and keys |
+| `order_by(...).take(k)` / `first` | Deferred top-k selection, then stable prefix sort | Expected O(n + k log k), O(n) selection records |
+| `sort_unstable` | Deferred full materialization, cached keys | O(n log n), O(n) records |
+| `inner_join` / `left_join` | Index right input, stream left and results | Expected O(L + R + matches), O(R) flat index |
+| `inner_join_index` | Probe reusable borrowed index | Expected O(L + matches), no per-probe allocation |
+| `cross_join` | Buffer right, stream results | O(R) retained input; result count L×R |
+| `right_join` / `full_join` | Index/materialize one side and match state; yield lazily | Expected O(L + R + matches), O(indexed side) storage |
+| `group_by` | Immediate materialization | Expected O(n), O(n) group members plus key lookup |
+| `group_by_sorted` | Immediate adjacent-key grouping | O(n), O(n) result storage; no hash lookup |
+| `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | One-pass keyed reduction | Expected O(n), O(unique keys) |
+| `aggregate_by` | Materializes members before callback | Expected O(n), O(n) group rows |
+| `distinct` / `distinct_by` | Lazy output; retains seen keys | Expected O(n), O(unique keys) |
+| `union` | Left-first lazy output; retains seen keys | Expected O(L + R), O(unique keys) |
+| `intersect` / `except` | Materialize right key set on first pull | Expected O(L + R), O(right keys + seen left keys) |
+| Owned `window` | Collect source and copy each window on first pull | O(n + output window items), copied output |
+| `slice_windows` / `slice_chunks` | Borrow sub-slices | O(number of slices), no item copies |
+| `chunk` | Pull at most one bounded batch per request | O(n) total; O(size) current batch |
+| `partition` | Consume and split output | O(n), result vectors |
 
-Consumers do not need to and cannot rely on `rivora::query::...` module paths:
-the public types are available directly from `rivora`, for example
-`rivora::Query` and `rivora::QueryError`. Pipeline extensions follow the same
-layout and re-export pattern in `src/pipeline/` and `src/lib.rs`.
+Allocation descriptions exclude caller-owned input and returned output buffers.
+`execute_into` appends to a caller buffer; reusing capacity avoids output
+reallocation. The allocation integration test traverses a borrowed filter/map
+pipeline without collecting and verifies zero allocations. It also checks
+index probes and `inner_join_index` with a pre-sized output buffer.
 
-## Execution and Ownership
+## Ordering and joins
 
-Streaming operations compose iterators and defer callbacks until consumption.
-The builder is consumed by each operation, and the source cannot be replayed.
-This avoids requiring `Clone` for every pipeline item and makes single-use
-sources such as generators natural inputs.
+Stable `order_by`, `order_by_desc`, `then_by`, and `then_by_desc` use one
+composite, typed comparator and cache each key once. Stable tie order follows
+the input order. `sort_unstable` opts out of stable equal-key ordering.
+`take(k)` and `first()` on `Sorted` use selection to avoid fully sorting all
+rows, while preserving stable order in the selected prefix.
 
-Materialization boundaries are explicit:
+`JoinIndex<K, T>` stores values in one flat node vector and uses key-to-linked
+node heads/tails. Repeated matches are traversed in insertion order. Its
+`probe` iterator borrows rows; `write_matches` appends those references to a
+caller vector without allocating when capacity suffices. `with_hasher` allows
+a caller-supplied `BuildHasher`; the index can be cleared and reused.
+`GroupWorkspace` and `SortWorkspace` retain allocation capacity for repeated
+keyed reductions and sorted materializations.
 
-- Sorting defers collecting and ordering items until its iterator is consumed.
-- Equi-joins defer execution, index the complete right side, and stream the
-  left side; outer and cross joins may buffer their output.
-- Grouping executes immediately and returns the separate `Grouped<K, T>`
-  result type.
-- Windows collect the input when their output iterator is consumed.
-- Grouped reductions and aggregate terminals consume the source.
+The ordinary join methods preserve their owned output shape and clone matched
+items when needed for multiple matches. If an iterator yields references, the
+`Clone` bound applies to those references, not the referenced record.
+`inner_join_index` yields references to indexed rows and does not require the
+indexed row to be `Clone`. Cross joins buffer only the right input and yield
+the cartesian product incrementally. Full/right joins store their indexed
+side and match state, not the complete joined output.
 
-Callback execution follows pipeline order. Pending sort criteria are flushed
-before subsequent non-ordering stages so `order_by(...).take(n)` sorts before
-limiting, while `take(n).order_by(...)` sorts only the limited values.
-Iterator and callback panics propagate; they are not converted into
-success-shaped results.
+## Grouping and aggregation
 
-## Typed Operations
+Hash-based groups and sets preserve first-seen ordering through a vector plus
+key-to-position lookup. `group_by_sorted` avoids hashing when callers guarantee
+equal keys are adjacent. `group_fold` creates each accumulator through an initializer and updates it
+in place, requiring no accumulator clones; `group_fold_with` is an alias.
+`scan` emits the initial accumulator and then clones only the value required
+for each owned output.
 
-The type system makes key and result constraints explicit:
+`aggregate_by` receives each complete group as a slice and therefore keeps
+group members. `aggregate_by_fold` is the streaming alternative for
+incremental reducers.
 
-- Join, grouping, membership, and set keys use `Eq + Hash`.
-- Sort keys use `Ord`.
-- Heterogeneous unions are represented by `Either<T, U>`.
-- Optional join sides and empty-value terminals use `Option`.
-- Invalid window dimensions return `QueryError`.
+## Errors and inspection
 
-These constraints avoid reflection, implicit coercion, and runtime validation
-of arbitrary key types. Grouped and grouped-reduction outputs use ordered
-vectors of `(key, value)` pairs rather than hash maps so first-seen order is
-stable.
+Invalid window and chunk dimensions return `QueryError`. Iterator and callback
+panics propagate. `trace` and `profile` are debug/instrumentation tools, not
+calibrated benchmarks. Criterion benchmarks compare hot paths with
+hand-written iterators; reports are calibration-only and intentionally have
+no pass/fail assertion or absolute latency threshold.
 
-## Inspection
+## Scope decisions
 
-`explain()` currently reports the lazy mode and the number of pending sort
-criteria. `profile()` includes its materialized result and elapsed duration;
-`Profile::traversed_elements` counts items yielded by the final pipeline, not
-raw source reads. Per-stage counts and elapsed time are available through
-`Trace`.
-
-## Scope Decisions
-
-- No SQL, database, ORM, persistence, or collection-specific query methods.
-- No custom equality callback for set operations; Rust key types use
-  `Eq + Hash`.
-- No dynamic field selection; projection uses explicitly typed closures.
-- Standard library only.
-
+- No SQL, persistence, reflection, or unrelated runtime dependencies.
+- No dynamic field selection; selectors remain typed closures.
+- Runtime dependencies remain standard-library-only.
+- Workspace reuse is explicit: `JoinIndex`, `GroupWorkspace`, and
+  `SortWorkspace` each retain their domain-specific storage.

@@ -8,3 +8,10 @@ description = "Typed, lazy in-memory query pipelines for Rust."
 license = "MIT"
 
 [dependencies]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "hot_paths"
+harness = false

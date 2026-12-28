@@ -1,166 +1,259 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use super::core::Query;
+use super::core::{KeyedSort, Query, Sorted};
 
-impl<T: 'static> Query<T> {
-    /// Keep items accepted by the predicate.
-    pub fn where_<F>(self, predicate: F) -> Self
+impl<I: Iterator> Query<I> {
+    pub fn where_<F>(self, predicate: F) -> Query<impl Iterator<Item = I::Item>>
     where
-        F: FnMut(&T) -> bool + 'static,
+        F: FnMut(&I::Item) -> bool,
     {
         self.filter(predicate)
     }
-    /// Alias for `where_` using the familiar iterator name.
-    pub fn filter<F>(self, mut predicate: F) -> Self
+}
+
+impl<I: Iterator, C> Sorted<I, C>
+where
+    C: KeyedSort<I::Item>,
+{
+    pub fn where_in<K, V, F>(self, values: V, selector: F) -> Query<impl Iterator<Item = I::Item>>
     where
-        F: FnMut(&T) -> bool + 'static,
+        K: Eq + Hash,
+        V: IntoIterator<Item = K>,
+        F: FnMut(&I::Item) -> K,
     {
-        let this = self.apply_sort();
-        Self {
-            source: Box::new(this.source.filter(move |item| predicate(item))),
-            sort_criteria: this.sort_criteria,
-        }
+        self.into_query().where_in(values, selector)
     }
-    /// Transform every item.
-    pub fn select<U, F>(self, projection: F) -> Query<U>
+
+    pub fn where_not_in<K, V, F>(
+        self,
+        values: V,
+        selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
     where
-        U: 'static,
-        F: FnMut(T) -> U + 'static,
+        K: Eq + Hash,
+        V: IntoIterator<Item = K>,
+        F: FnMut(&I::Item) -> K,
     {
-        let this = self.apply_sort();
+        self.into_query().where_not_in(values, selector)
+    }
+
+    pub fn where_in_values<V>(self, values: V) -> Query<impl Iterator<Item = I::Item>>
+    where
+        I::Item: Eq + Hash + Clone,
+        V: IntoIterator<Item = I::Item>,
+    {
+        self.into_query().where_in_values(values)
+    }
+
+    pub fn where_not_in_values<V>(self, values: V) -> Query<impl Iterator<Item = I::Item>>
+    where
+        I::Item: Eq + Hash + Clone,
+        V: IntoIterator<Item = I::Item>,
+    {
+        self.into_query().where_not_in_values(values)
+    }
+
+    pub fn bounds<K, F>(self, min: K, max: K, selector: F) -> Query<impl Iterator<Item = I::Item>>
+    where
+        K: Ord,
+        F: FnMut(&I::Item) -> K,
+    {
+        self.into_query().bounds(min, max, selector)
+    }
+
+    pub fn where_between<K, F>(
+        self,
+        min: K,
+        max: K,
+        selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
+    where
+        K: Ord,
+        F: FnMut(&I::Item) -> K,
+    {
+        self.into_query().where_between(min, max, selector)
+    }
+
+    pub fn distinct(self) -> Query<impl Iterator<Item = I::Item>>
+    where
+        I::Item: Clone + Eq + Hash,
+    {
+        self.into_query().distinct()
+    }
+
+    pub fn distinct_by<K, F>(self, key: F) -> Query<impl Iterator<Item = I::Item>>
+    where
+        K: Eq + Hash,
+        F: FnMut(&I::Item) -> K,
+    {
+        self.into_query().distinct_by(key)
+    }
+
+    pub fn tap<F>(self, effect: F) -> Query<impl Iterator<Item = I::Item>>
+    where
+        F: FnMut(&I::Item),
+    {
+        self.into_query().tap(effect)
+    }
+}
+
+impl<I: Iterator> Query<I> {
+    pub fn filter<F>(self, predicate: F) -> Query<impl Iterator<Item = I::Item>>
+    where
+        F: FnMut(&I::Item) -> bool,
+    {
         Query {
-            source: Box::new(this.source.map(projection)),
-            sort_criteria: Vec::new(),
+            source: self.source.filter(predicate),
         }
     }
-    /// Alias for [`Query::select`].
-    pub fn project<U, F>(self, projection: F) -> Query<U>
+
+    pub fn select<U, F>(self, projection: F) -> Query<impl Iterator<Item = U>>
     where
-        U: 'static,
-        F: FnMut(T) -> U + 'static,
+        F: FnMut(I::Item) -> U,
+    {
+        Query {
+            source: self.source.map(projection),
+        }
+    }
+
+    pub fn project<U, F>(self, projection: F) -> Query<impl Iterator<Item = U>>
+    where
+        F: FnMut(I::Item) -> U,
     {
         self.select(projection)
     }
-    /// Alias for [`Query::select`].
-    pub fn pluck<U, F>(self, projection: F) -> Query<U>
+
+    pub fn pluck<U, F>(self, projection: F) -> Query<impl Iterator<Item = U>>
     where
-        U: 'static,
-        F: FnMut(T) -> U + 'static,
+        F: FnMut(I::Item) -> U,
     {
         self.select(projection)
     }
-    /// Keep values inside an inclusive key range.
-    pub fn bounds<K, F>(self, min: K, max: K, mut selector: F) -> Self
+
+    pub fn bounds<K, F>(
+        self,
+        min: K,
+        max: K,
+        mut selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
     where
-        K: Ord + 'static,
-        F: FnMut(&T) -> K + 'static,
+        K: Ord,
+        F: FnMut(&I::Item) -> K,
     {
         self.filter(move |item| {
             let key = selector(item);
             key >= min && key <= max
         })
     }
-    /// Keep values between the bounds with a key selector.
-    pub fn where_between<K, F>(self, min: K, max: K, selector: F) -> Self
+
+    pub fn where_between<K, F>(
+        self,
+        min: K,
+        max: K,
+        selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
     where
-        K: Ord + 'static,
-        F: FnMut(&T) -> K + 'static,
+        K: Ord,
+        F: FnMut(&I::Item) -> K,
     {
         self.bounds(min, max, selector)
     }
-    /// Keep items whose selected key belongs to `values`.
-    pub fn where_in<K, I, F>(self, values: I, mut selector: F) -> Self
+
+    pub fn where_in<K, V, F>(
+        self,
+        values: V,
+        mut selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
     where
-        K: Eq + Hash + 'static,
-        I: IntoIterator<Item = K>,
-        I::IntoIter: 'static,
-        F: FnMut(&T) -> K + 'static,
+        K: Eq + Hash,
+        V: IntoIterator<Item = K>,
+        F: FnMut(&I::Item) -> K,
     {
-        let this = self.apply_sort();
-        let mut values = values.into_iter();
+        let mut values = Some(values.into_iter());
         let mut set: Option<HashSet<K>> = None;
-        let source = this.source.filter(move |item| {
-            if set.is_none() {
-                set = Some(values.by_ref().collect());
-            }
-            set.as_ref()
-                .is_some_and(|set| set.contains(&selector(item)))
-        });
-        Self {
-            source: Box::new(source),
-            sort_criteria: this.sort_criteria,
+        Query {
+            source: self.source.filter(move |item| {
+                if set.is_none() {
+                    let iter = values.take().expect("membership initialized");
+                    let (lower, _) = iter.size_hint();
+                    let mut collected = HashSet::with_capacity(lower);
+                    collected.extend(iter);
+                    set = Some(collected);
+                }
+                set.as_ref()
+                    .is_some_and(|set| set.contains(&selector(item)))
+            }),
         }
     }
-    /// Keep items whose selected key is absent from `values`.
-    pub fn where_not_in<K, I, F>(self, values: I, mut selector: F) -> Self
+
+    pub fn where_not_in<K, V, F>(
+        self,
+        values: V,
+        mut selector: F,
+    ) -> Query<impl Iterator<Item = I::Item>>
     where
-        K: Eq + Hash + 'static,
-        I: IntoIterator<Item = K>,
-        I::IntoIter: 'static,
-        F: FnMut(&T) -> K + 'static,
+        K: Eq + Hash,
+        V: IntoIterator<Item = K>,
+        F: FnMut(&I::Item) -> K,
     {
-        let this = self.apply_sort();
-        let mut values = values.into_iter();
+        let mut values = Some(values.into_iter());
         let mut set: Option<HashSet<K>> = None;
-        let source = this.source.filter(move |item| {
-            if set.is_none() {
-                set = Some(values.by_ref().collect());
-            }
-            set.as_ref()
-                .is_some_and(|set| !set.contains(&selector(item)))
-        });
-        Self {
-            source: Box::new(source),
-            sort_criteria: this.sort_criteria,
+        Query {
+            source: self.source.filter(move |item| {
+                if set.is_none() {
+                    let iter = values.take().expect("membership initialized");
+                    let (lower, _) = iter.size_hint();
+                    let mut collected = HashSet::with_capacity(lower);
+                    collected.extend(iter);
+                    set = Some(collected);
+                }
+                set.as_ref()
+                    .is_some_and(|set| !set.contains(&selector(item)))
+            }),
         }
     }
-    /// Identity-key convenience for [`Query::where_in`].
-    pub fn where_in_values<I>(self, values: I) -> Self
+
+    pub fn where_in_values<V>(self, values: V) -> Query<impl Iterator<Item = I::Item>>
     where
-        T: Eq + Hash + Clone,
-        I: IntoIterator<Item = T>,
-        I::IntoIter: 'static,
+        I::Item: Eq + Hash + Clone,
+        V: IntoIterator<Item = I::Item>,
     {
         self.where_in(values, |item| item.clone())
     }
-    /// Identity-key convenience for [`Query::where_not_in`].
-    pub fn where_not_in_values<I>(self, values: I) -> Self
+
+    pub fn where_not_in_values<V>(self, values: V) -> Query<impl Iterator<Item = I::Item>>
     where
-        T: Eq + Hash + Clone,
-        I: IntoIterator<Item = T>,
-        I::IntoIter: 'static,
+        I::Item: Eq + Hash + Clone,
+        V: IntoIterator<Item = I::Item>,
     {
         self.where_not_in(values, |item| item.clone())
     }
-    /// Remove duplicate items.
-    pub fn distinct(self) -> Self
+
+    pub fn distinct(self) -> Query<impl Iterator<Item = I::Item>>
     where
-        T: Clone + Eq + Hash,
+        I::Item: Clone + Eq + Hash,
     {
-        self.distinct_by(|item: &T| item.clone())
+        self.distinct_by(Clone::clone)
     }
-    /// Remove duplicate items using a hashable key.
-    pub fn distinct_by<K, F>(self, mut key: F) -> Self
+
+    pub fn distinct_by<K, F>(self, mut key: F) -> Query<impl Iterator<Item = I::Item>>
     where
-        K: Eq + Hash + 'static,
-        F: FnMut(&T) -> K + 'static,
+        K: Eq + Hash,
+        F: FnMut(&I::Item) -> K,
     {
-        let this = self.apply_sort();
         let mut seen = HashSet::<K>::new();
-        Self {
-            source: Box::new(this.source.filter(move |item| seen.insert(key(item)))),
-            sort_criteria: this.sort_criteria,
+        Query {
+            source: self.source.filter(move |item| seen.insert(key(item))),
         }
     }
-    pub fn tap<F>(self, mut effect: F) -> Self
+
+    pub fn tap<F>(self, effect: F) -> Query<impl Iterator<Item = I::Item>>
     where
-        F: FnMut(&T) + 'static,
+        F: FnMut(&I::Item),
     {
-        let this = self.apply_sort();
-        Self {
-            source: Box::new(this.source.inspect(move |item| effect(item))),
-            sort_criteria: this.sort_criteria,
+        Query {
+            source: self.source.inspect(effect),
         }
     }
 }
