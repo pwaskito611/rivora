@@ -27,8 +27,8 @@ people and AI agents to understand, extend, and maintain.
 |---|---|---|
 | Filter, project, and limit records | `where_`, `select`, `bounds`, `distinct`, `take` | [Query](query.md#filtering-and-projection) |
 | Combine related sources | `inner_join`, outer joins, `semi_join`, `cross_join` | [Query](query.md#joins) |
-| Group and summarize | `group_by`, `group_fold`, `count_by`, `sum_by` | [Query](query.md#grouping-and-aggregation) |
-| Sort and compare collections | `order_by`, `then_by`, `union`, `intersect`, `except` | [Query](query.md#ordering-and-set-operations) |
+| Group and summarize | `group_by`, `GroupQuery::{collect, count, sum, fold}`, `group_fold` | [Query](query.md#grouping-and-aggregation) |
+| Sort and compare collections | `order_by`, `order_with`, `then_by`, `then_with`, `union`, `intersect`, `except` | [Query](query.md#ordering-and-set-operations) |
 | Transform or consume a pipeline | `zip`, `flat_map`, `window`, `execute`, `profile` | [Query](query.md#transforms-and-terminals) |
 | Reuse a stage or handle item errors | `pipe`, `and_then`, `map_ok`, `map_err`, `try_execute` | [Pipeline](pipeline.md) |
 | Validate and inspect items | `Validator`, `validate`, `Trace`, `trace` | [Pipeline](pipeline.md) |

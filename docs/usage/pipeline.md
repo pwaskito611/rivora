@@ -191,8 +191,9 @@ assert_eq!(written, 3);
 assert_eq!(sink.0, vec![1, 2, 3]);
 ```
 
-The public `QueryError` enum is exhaustive. `InvalidChunkSize` is an additional
-variant, so downstream exhaustive matches must account for it.
+The public `QueryError` enum is exhaustive. Downstream exhaustive matches must
+handle `InvalidChunkSize` and `GroupKeyOutOfRange` in addition to
+`InvalidWindowSize`.
 
 ## Deliberate Scope Limits
 

@@ -37,7 +37,7 @@ fn duplicate_inner_join_is_cartesian_per_key() {
 
 #[test]
 fn group_and_set_semantics_are_deterministic() {
-    let grouped = Query::from(vec![1, 2, 2, 3]).group_by(|n| n % 2);
+    let grouped = Query::from(vec![1, 2, 2, 3]).group_by(|n| n % 2).collect();
     assert_eq!(grouped.groups[0].key, 1);
     assert_eq!(grouped.groups[0].items, vec![1, 3]);
     assert_eq!(grouped.groups[1].items, vec![2, 2]);
@@ -54,6 +54,146 @@ fn group_and_set_semantics_are_deterministic() {
         .intersect(vec![2, 3, 4], |n| *n, |n| *n)
         .execute();
     assert_eq!(intersect, vec![2, 3]);
+}
+
+#[test]
+fn deferred_group_builder_config_and_aggregate_workspaces() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::BuildHasherDefault;
+
+    let rows = vec![("red", 2), ("blue", 3), ("red", 4)];
+    let counts = Query::from(rows.clone())
+        .group_by(|row| row.0)
+        .expected_groups(2)
+        .with_hasher(BuildHasherDefault::<DefaultHasher>::default())
+        .count();
+    assert_eq!(counts, vec![("red", 2), ("blue", 1)]);
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .sum(|row| row.1),
+        vec![("red", 6), ("blue", 3)]
+    );
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .fold(|_| 0, |total, row| *total += row.1),
+        vec![("red", 6), ("blue", 3)]
+    );
+
+    let mut count_workspace = GroupWorkspace::<&str, usize>::new();
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .expected_groups(2)
+            .count_with_workspace(&mut count_workspace),
+        [("red", 2), ("blue", 1)]
+    );
+    let capacity = count_workspace.capacity();
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .count_with_workspace(&mut count_workspace),
+        [("red", 2), ("blue", 1)]
+    );
+    assert_eq!(count_workspace.capacity(), capacity);
+
+    let mut sum_workspace = GroupWorkspace::<&str, i32>::new();
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .sum_with_workspace(&mut sum_workspace, |row| row.1),
+        [("red", 6), ("blue", 3)]
+    );
+
+    let mut fold_workspace = GroupWorkspace::<&str, i32>::new();
+    assert_eq!(
+        Query::from(rows).group_by(|row| row.0).fold_with_workspace(
+            &mut fold_workspace,
+            |_| 10,
+            |total, row| *total += row.1
+        ),
+        [("red", 16), ("blue", 13)]
+    );
+}
+
+#[test]
+fn grouped_sum_uses_first_projected_value_not_default() {
+    #[derive(Debug, PartialEq)]
+    struct Offset(i32);
+
+    impl Default for Offset {
+        fn default() -> Self {
+            Self(100)
+        }
+    }
+
+    impl std::ops::AddAssign for Offset {
+        fn add_assign(&mut self, rhs: Self) {
+            self.0 += rhs.0;
+        }
+    }
+
+    let rows = vec![("a", 2), ("a", 3), ("b", 4)];
+    let expected = vec![("a", Offset(5)), ("b", Offset(4))];
+    assert_eq!(
+        Query::from(rows.clone())
+            .group_by(|row| row.0)
+            .sum(|row| Offset(row.1)),
+        expected
+    );
+
+    let mut workspace = GroupWorkspace::<&str, Offset>::new();
+    assert_eq!(
+        Query::from(rows)
+            .group_by(|row| row.0)
+            .sum_with_workspace(&mut workspace, |row| Offset(row.1)),
+        [("a", Offset(5)), ("b", Offset(4))]
+    );
+}
+
+#[test]
+fn group_query_defers_source_until_a_terminal() {
+    use std::cell::Cell;
+
+    let visited = Cell::new(0);
+    let source = std::iter::from_fn(|| {
+        let next = visited.get() + 1;
+        visited.set(next);
+        (next <= 3).then_some(next)
+    });
+    let grouped = Query::from(source).group_by(|number| number % 2);
+    assert_eq!(visited.get(), 0);
+    assert_eq!(grouped.count(), vec![(1, 2), (0, 1)]);
+    assert_eq!(visited.get(), 4);
+}
+
+#[test]
+fn dense_grouping_checks_bounds_and_keeps_first_seen_order() {
+    let groups = Query::from(vec![(2usize, 'a'), (0, 'b'), (2, 'c'), (1, 'd')])
+        .group_dense(3, |row| row.0)
+        .unwrap();
+    assert_eq!(
+        groups.groups,
+        vec![
+            Group {
+                key: 2,
+                items: vec![(2, 'a'), (2, 'c')]
+            },
+            Group {
+                key: 0,
+                items: vec![(0, 'b')]
+            },
+            Group {
+                key: 1,
+                items: vec![(1, 'd')]
+            }
+        ]
+    );
+    assert_eq!(
+        Query::from(vec![0usize, 2]).group_dense(2, |key| *key),
+        Err(QueryError::GroupKeyOutOfRange { key: 2, groups: 2 })
+    );
 }
 
 #[test]
@@ -85,6 +225,29 @@ fn windows_and_stable_order() {
         .order_by(|x| x.0)
         .execute();
     assert_eq!(out, vec![(1, "a"), (2, "b"), (2, "c")]);
+}
+
+#[test]
+fn custom_sort_comparators_and_unstable_mode() {
+    use std::cmp::Ordering;
+
+    let rows = vec![(1, 'c'), (0, 'z'), (1, 'a'), (1, 'c')];
+    let sorted = Query::from(rows.clone())
+        .order_with(|left, right| left.0.cmp(&right.0))
+        .then_with(|left, right| left.1.cmp(&right.1))
+        .execute();
+    assert_eq!(sorted, vec![(0, 'z'), (1, 'a'), (1, 'c'), (1, 'c')]);
+
+    let stable = Query::from(vec![(1, 'a'), (1, 'b'), (1, 'c')])
+        .order_with(|_, _| Ordering::Equal)
+        .execute();
+    assert_eq!(stable, vec![(1, 'a'), (1, 'b'), (1, 'c')]);
+
+    let explanation = Query::from(vec![3, 1, 2])
+        .order_with(|left, right| left.cmp(right))
+        .unstable()
+        .explain();
+    assert_eq!(explanation.mode, "unstable-sort");
 }
 
 #[test]
@@ -165,6 +328,7 @@ fn membership_and_grouped_reductions() {
 
     let groups = Query::from(vec![1, 2, 3, 4])
         .group_by(|n| n % 2)
+        .collect()
         .fold_groups(0, |acc, item, _| acc + item);
     assert_eq!(groups, vec![(1, 4), (0, 6)]);
 }

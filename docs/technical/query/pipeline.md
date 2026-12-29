@@ -31,7 +31,8 @@ The modules do not add asynchronous, parallel, branch, tee, or dedicated
 fallible-query abstractions. Per-item failures remain ordinary `Result` values.
 Chunk size validation returns a typed `QueryError` rather than panicking; this
 adds an exhaustive public enum variant and therefore requires downstream
-exhaustive matches to handle `InvalidChunkSize`.
+exhaustive matches to handle `InvalidChunkSize`. Dense grouping likewise
+reports out-of-range keys with `GroupKeyOutOfRange`.
 
 Equi-joins defer right-side indexing until the first pull. The complete right
 input is indexed in order, then left items are consumed one at a time and

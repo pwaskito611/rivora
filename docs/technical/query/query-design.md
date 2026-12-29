@@ -32,13 +32,17 @@ collecting output necessarily allocates unless the caller reuses storage with
 | Filter/map/flat-map/zip/take | Lazy iterator composition | O(n) traversal; no pipeline allocation |
 | `execute` / `execute_into` | Consumes source | O(n); output vector; `execute` reserves from size hint |
 | Stable sorting | Deferred full materialization; cached keys; one sort | O(n log n), O(n) items and keys |
-| `order_by(...).take(k)` / `first` | Deferred top-k selection, then stable prefix sort | Expected O(n + k log k), O(n) selection records |
-| `sort_unstable` | Deferred full materialization, cached keys | O(n log n), O(n) records |
+| `order_by(...).take(k)` | Deferred bounded top-k selection, then prefix sort | For k > 0, expected O(n log k + k log k), O(k) retained selection storage |
+| `Sorted::first()` | Deferred linear scan for best item | O(n) comparisons, O(1) retained item storage |
+| `.unstable()` on `Sorted` | Deferred full materialization with unstable sort | O(n log n), O(n) records |
 | `inner_join` / `left_join` | Index right input, stream left and results | Expected O(L + R + matches), O(R) flat index |
 | `inner_join_index` | Probe reusable borrowed index | Expected O(L + matches), no per-probe allocation |
 | `cross_join` | Buffer right, stream results | O(R) retained input; result count L×R |
 | `right_join` / `full_join` | Index/materialize one side and match state; yield lazily | Expected O(L + R + matches), O(indexed side) storage |
-| `group_by` | Immediate materialization | Expected O(n), O(n) group members plus key lookup |
+| `group_by` | Returns deferred `GroupQuery`; a terminal consumes the source | Depends on terminal; grouping is expected O(n) |
+| `GroupQuery::collect` | Materializes groups and their members on terminal call | Expected O(n), O(n) items plus key lookup |
+| `GroupQuery::{count, sum, fold}` | One-pass ordered keyed reduction on terminal call | Expected O(n), O(unique keys) lookup/result storage |
+| `group_dense` | Immediate checked grouping of observed integer keys | O(n + groups), O(groups + observed keys/items) |
 | `group_by_sorted` | Immediate adjacent-key grouping | O(n), O(n) result storage; no hash lookup |
 | `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | One-pass keyed reduction | Expected O(n), O(unique keys) |
 | `aggregate_by` | Materializes members before callback | Expected O(n), O(n) group rows |
@@ -58,11 +62,16 @@ index probes and `inner_join_index` with a pre-sized output buffer.
 
 ## Ordering and joins
 
-Stable `order_by`, `order_by_desc`, `then_by`, and `then_by_desc` use one
-composite, typed comparator and cache each key once. Stable tie order follows
-the input order. `sort_unstable` opts out of stable equal-key ordering.
-`take(k)` and `first()` on `Sorted` use selection to avoid fully sorting all
-rows, while preserving stable order in the selected prefix.
+`order_by`, `order_by_desc`, `order_with`, `then_by`, `then_by_desc`, and
+`then_with` produce a deferred `Sorted` pipeline. Ordering is stable by
+default; equal comparisons retain input order. `order_with` and `then_with`
+compare item references directly, while key-based criteria cache each selected
+key once. `.unstable()` selects an unstable full sort or top-k prefix sort when
+equal-key order is irrelevant.
+
+`take(k)` on `Sorted` uses a bounded selection heap, retaining at most `k`
+items and their cached keys before sorting the selected prefix. `first()` on
+`Sorted` scans once for the best item rather than invoking top-k or sorting.
 
 `JoinIndex<K, T>` stores values in one flat node vector and uses key-to-linked
 node heads/tails. Repeated matches are traversed in insertion order. Its
@@ -83,11 +92,17 @@ side and match state, not the complete joined output.
 ## Grouping and aggregation
 
 Hash-based groups and sets preserve first-seen ordering through a vector plus
-key-to-position lookup. `group_by_sorted` avoids hashing when callers guarantee
-equal keys are adjacent. `group_fold` creates each accumulator through an initializer and updates it
-in place, requiring no accumulator clones; `group_fold_with` is an alias.
-`scan` emits the initial accumulator and then clones only the value required
-for each owned output.
+key-to-position lookup. `group_by` returns a deferred `GroupQuery` whose
+`collect`, `count`, `sum`, and `fold` terminals consume the source.
+`expected_groups` controls the reservation hint; `with_hasher` selects the
+hasher for owned-result terminals. Workspace terminals borrow their ordered
+results and use the workspace's hasher. `group_dense` validates integer keys,
+includes only observed keys, and retains first-seen order.
+`group_by_sorted` avoids hashing when callers guarantee equal keys are
+adjacent. `group_fold` creates each accumulator through an initializer and
+updates it in place, requiring no accumulator clones; `group_fold_with` is an
+alias. `scan` emits the initial accumulator and then clones only the value
+required for each owned output.
 
 `aggregate_by` receives each complete group as a slice and therefore keeps
 group members. `aggregate_by_fold` is the streaming alternative for

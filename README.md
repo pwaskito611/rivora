@@ -16,7 +16,7 @@ materialization, and errors—remains explicit in the API and documentation.
 
 - Lazy filtering, projection, bounds, and iterator transformations.
 - Hash-based inner, outer, semi, anti, and cross joins.
-- Stable grouping, set operations, ordering, and grouped reductions.
+- Deferred grouping, stable set operations and ordering, and grouped reductions.
 - Short-circuit terminals, numeric aggregates, windows, and query profiling.
 - Reusable `pipe` stages, fallible pipelines and typed `QueryError` handling,
   validation, per-stage `trace` points, lazy `chunk` batches, chaining, and
@@ -102,11 +102,15 @@ assert_eq!(rejected[0].violations, vec!["value must not be negative"]);
 ```
 
 Query builders consume themselves as they are chained. Streaming operations
-remain deferred until execution; grouping materializes its input, and equi-joins
-index the right side while streaming the left. Rust's type system makes key
-equality, ordering, ownership, and empty aggregate behavior explicit. See the
-[Query guide](docs/usage/query.md) and [Pipeline guide](docs/usage/pipeline.md)
-for the full API and its Rust-specific semantics.
+remain deferred until execution. `group_by` also returns a deferred
+`GroupQuery`: choose `collect`, `count`, `sum`, or `fold` to consume the source.
+Grouping and equi-joins materialize indexes as needed; joins index the right
+side while streaming the left. Ordering is stable by default, with
+`.unstable()` available when stability is unnecessary. Rust's type system makes
+key equality, ordering, ownership, and empty aggregate behavior explicit. See
+the [Query guide](docs/usage/query.md) and
+[Pipeline guide](docs/usage/pipeline.md) for the full API and its
+Rust-specific semantics.
 
 ## Project Structure
 
@@ -154,8 +158,8 @@ cargo clippy --all-targets -- -D warnings
 cargo doc --no-deps
 ```
 
-Rivora is currently an early, evolving crate; public APIs may change before a
-stable release.
+Rivora is at version 0.2.0; public APIs may continue to evolve before a
+stable 1.0 release.
 
 ## Documentation
 

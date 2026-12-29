@@ -7,10 +7,12 @@ pub struct OrderBy<F, const DESC: bool>(F);
 
 impl<T, K: Ord, F: FnMut(&T) -> K, const DESC: bool> KeyedSort<T> for OrderBy<F, DESC> {
     type Key = K;
+
     fn key(&mut self, item: &T) -> K {
         (self.0)(item)
     }
-    fn compare(&self, left: &K, right: &K) -> Ordering {
+
+    fn compare(&mut self, _left_item: &T, left: &K, _right_item: &T, right: &K) -> Ordering {
         if DESC {
             right.cmp(left)
         } else {
@@ -32,11 +34,21 @@ where
     K: Ord,
 {
     type Key = (P::Key, K);
+
     fn key(&mut self, item: &T) -> Self::Key {
         (self.previous.key(item), (self.key)(item))
     }
-    fn compare(&self, left: &Self::Key, right: &Self::Key) -> Ordering {
-        let order = self.previous.compare(&left.0, &right.0);
+
+    fn compare(
+        &mut self,
+        left_item: &T,
+        left: &Self::Key,
+        right_item: &T,
+        right: &Self::Key,
+    ) -> Ordering {
+        let order = self
+            .previous
+            .compare(left_item, &left.0, right_item, &right.0);
         if order != Ordering::Equal {
             return order;
         }
@@ -46,6 +58,59 @@ where
             left.1.cmp(&right.1)
         }
     }
+
+    fn criteria_count(&self) -> usize {
+        self.previous.criteria_count() + 1
+    }
+}
+
+#[doc(hidden)]
+pub struct OrderWith<F>(F);
+
+impl<T, F: FnMut(&T, &T) -> Ordering> KeyedSort<T> for OrderWith<F> {
+    type Key = ();
+
+    fn key(&mut self, _item: &T) {}
+
+    fn compare(&mut self, left_item: &T, _left: &(), right_item: &T, _right: &()) -> Ordering {
+        (self.0)(left_item, right_item)
+    }
+}
+
+#[doc(hidden)]
+pub struct ThenWith<P, F> {
+    previous: P,
+    compare: F,
+}
+
+impl<T, P, F> KeyedSort<T> for ThenWith<P, F>
+where
+    P: KeyedSort<T>,
+    F: FnMut(&T, &T) -> Ordering,
+{
+    type Key = (P::Key, ());
+
+    fn key(&mut self, item: &T) -> Self::Key {
+        (self.previous.key(item), ())
+    }
+
+    fn compare(
+        &mut self,
+        left_item: &T,
+        left: &Self::Key,
+        right_item: &T,
+        right: &Self::Key,
+    ) -> Ordering {
+        let order = self
+            .previous
+            .compare(left_item, &left.0, right_item, &right.0);
+        if order == Ordering::Equal {
+            (self.compare)(left_item, right_item)
+        } else {
+            order
+        }
+    }
+
     fn criteria_count(&self) -> usize {
         self.previous.criteria_count() + 1
     }
@@ -61,17 +126,11 @@ impl<I: Iterator> Query<I> {
         Sorted {
             source: self.source,
             sorter: OrderBy(key),
+            stable: true,
         }
     }
 
-    pub fn order_by_cached<K, F>(self, key: F) -> Sorted<I, OrderBy<F, false>>
-    where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
-    {
-        self.order_by(key)
-    }
-
+    /// Begin a stable descending ordering by a selected key.
     pub fn order_by_desc<K, F>(self, key: F) -> Sorted<I, OrderBy<F, true>>
     where
         K: Ord,
@@ -80,15 +139,36 @@ impl<I: Iterator> Query<I> {
         Sorted {
             source: self.source,
             sorter: OrderBy(key),
+            stable: true,
         }
     }
 
-    pub fn sort_by<K, F>(self, key: F) -> Sorted<I, OrderBy<F, false>>
+    /// Begin an ordering with a custom comparison over items.
+    ///
+    /// ```
+    /// use rivora::Query;
+    ///
+    /// let rows = Query::from(vec![(2, "b"), (1, "z"), (1, "a")])
+    ///     .order_with(|left, right| left.0.cmp(&right.0))
+    ///     .then_with(|left, right| left.1.cmp(right.1))
+    ///     .execute();
+    /// assert_eq!(rows, vec![(1, "a"), (1, "z"), (2, "b")]);
+    ///
+    /// let unstable = Query::from(vec![3, 1, 2])
+    ///     .order_by(|value| *value)
+    ///     .unstable()
+    ///     .execute();
+    /// assert_eq!(unstable, vec![1, 2, 3]);
+    /// ```
+    pub fn order_with<F>(self, compare: F) -> Sorted<I, OrderWith<F>>
     where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
+        F: FnMut(&I::Item, &I::Item) -> Ordering,
     {
-        self.order_by(key)
+        Sorted {
+            source: self.source,
+            sorter: OrderWith(compare),
+            stable: true,
+        }
     }
 }
 
@@ -96,6 +176,7 @@ impl<I: Iterator, P> Sorted<I, P>
 where
     P: KeyedSort<I::Item>,
 {
+    /// Add a stable ascending key criterion after the existing criteria.
     pub fn then_by<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, false>>
     where
         K: Ord,
@@ -107,9 +188,11 @@ where
                 previous: self.sorter,
                 key,
             },
+            stable: self.stable,
         }
     }
 
+    /// Add a stable descending key criterion after the existing criteria.
     pub fn then_by_desc<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, true>>
     where
         K: Ord,
@@ -121,71 +204,28 @@ where
                 previous: self.sorter,
                 key,
             },
+            stable: self.stable,
         }
     }
 
-    pub fn order_by<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, false>>
+    /// Add a custom comparison after the preceding sort criteria.
+    pub fn then_with<F>(self, compare: F) -> Sorted<I, ThenWith<P, F>>
     where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
+        F: FnMut(&I::Item, &I::Item) -> Ordering,
     {
-        self.then_by(key)
+        Sorted {
+            source: self.source,
+            sorter: ThenWith {
+                previous: self.sorter,
+                compare,
+            },
+            stable: self.stable,
+        }
     }
 
-    pub fn order_by_desc<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, true>>
-    where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
-    {
-        self.then_by_desc(key)
-    }
-
-    pub fn order_by_cached<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, false>>
-    where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
-    {
-        self.then_by(key)
-    }
-
-    pub fn sort_by<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, false>>
-    where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
-    {
-        self.then_by(key)
-    }
-
-    pub fn then_by_cached<K, F>(self, key: F) -> Sorted<I, ThenBy<P, F, false>>
-    where
-        K: Ord,
-        F: FnMut(&I::Item) -> K,
-    {
-        self.then_by(key)
-    }
-}
-
-impl<I: Iterator, C> Sorted<I, C>
-where
-    C: KeyedSort<I::Item>,
-{
-    pub fn sort_unstable(self) -> Query<impl Iterator<Item = I::Item>> {
-        let mut source = self.source;
-        let mut sorter = self.sorter;
-        let mut sorted = None;
-        Query::from(std::iter::from_fn(move || {
-            if sorted.is_none() {
-                let mut rows: Vec<_> = source
-                    .by_ref()
-                    .map(|item| {
-                        let key = sorter.key(&item);
-                        (item, key)
-                    })
-                    .collect();
-                rows.sort_unstable_by(|(_, a), (_, b)| sorter.compare(a, b));
-                sorted = Some(rows.into_iter().map(|(item, _)| item));
-            }
-            sorted.as_mut()?.next()
-        }))
+    /// Select unstable sorting as the materialization mode.
+    pub fn unstable(mut self) -> Self {
+        self.stable = false;
+        self
     }
 }

@@ -25,13 +25,14 @@ assert_eq!(values, vec![20, 40]);
 | Match keys and ranges | `where_in`, `where_not_in`, `where_in_values`, `where_not_in_values`, `bounds`, `where_between` |
 | Bound and inspect items | `take`, `limit`, `drop`, `offset`, `take_while`, `skip_while`, `distinct`, `distinct_by`, `tap` |
 | Join sources | `JoinIndex`, `inner_join` (`join` alias), `inner_join_index`, `left_join`, `right_join`, `full_join`, `semi_join`, `anti_join`, `cross_join`; `_with` variants accept a combiner |
-| Group and aggregate | `group_by`, `group_by_sorted`, `group_fold`, `aggregate_by`, `aggregate_by_fold`, `count_by`, `sum_by`, `aggregate`, `fold`, `fold_while`, `scan` |
-| Order | `order_by`, `order_by_desc`, `then_by`, `then_by_desc`, `sort_by`, `sort_unstable` |
+| Group and aggregate | Deferred `group_by` → `GroupQuery::{collect, count, sum, fold}`, `expected_groups`, `with_hasher`, workspace terminals; `group_dense`, `group_by_sorted`, `group_fold`, `aggregate_by`, `aggregate_by_fold`, `count_by`, `sum_by` |
+| Order | `order_by`, `order_by_desc`, `order_with`, `then_by`, `then_by_desc`, `then_with`, `.unstable()` |
 | Set operations | `union`, `union_all`, `intersect`, `except` |
 | Pair and batch | `zip`, `zip_with`, `window`, `Query::slice_windows`, `Query::slice_chunks` |
 | Terminal results | `exists`, `first`, `last`, `count`, `sum`, `mean`, `average`, `min`, `max`, `min_by`, `max_by`, `partition` |
 
 Core public types include `Query<I>` (the consuming builder over `Iterator`),
+`GroupQuery<I, K, F, S>` (deferred grouping and terminal selection),
 `Sorted<I, C>` (a sorted query with a typed comparator), `JoinIndex<K, T>`
 (a reusable right-side index), `Group<K, T>`
 and `Grouped<K, T>` (ordered group results), `Either<L, R>` (heterogeneous
@@ -40,7 +41,12 @@ union items), `QueryError` (invalid operation parameters),
 result with a final-output count and elapsed time).
 
 `GroupWorkspace` and `SortWorkspace` retain capacity across executions.
-`group_fold_with_workspace` writes into reusable keyed accumulation storage;
+`GroupQuery` supports `expected_groups(n)` for a reservation hint and
+`with_hasher(builder)` for its owned-result terminals. Its
+`count_with_workspace`, `sum_with_workspace`, and `fold_with_workspace`
+terminals reuse a `GroupWorkspace` and return a borrowed, first-seen-ordered
+slice; workspace-backed operations use the workspace's hasher.
+`group_fold_with_workspace` is the corresponding `Query` terminal.
 `Sorted::execute_with_workspace` reuses cached-key storage and appends sorted
 items into a caller-owned vector. `JoinIndex::clear` and `reserve` support
 rebuilding a reusable index. `JoinIndex::with_hasher` and
@@ -136,8 +142,67 @@ assert_eq!(result, vec![(2, "hot"), (2, "iced"), (3, "hot"), (3, "iced")]);
 
 ## Grouping and Aggregation
 
-`group_by(selector)` materializes the input and returns `Grouped<K, T>`.
-Groups retain the first-seen key order and store their items in input order.
+`group_by(selector)` returns a deferred `GroupQuery`; it does not consume the
+input until a terminal is called. The grouping terminals are:
+
+- `collect()` materializes a `Grouped<K, T>` with each group's items in input
+  order.
+- `count()` returns ordered `(key, item_count)` pairs.
+- `sum(value_fn)` returns ordered `(key, sum)` pairs. The selected value type
+  implements `AddAssign`; values are projected from borrowed input items.
+- `fold(initializer, reducer)` returns ordered `(key, accumulator)` pairs.
+  `initializer` receives `&key` once for each observed key, and `reducer`
+  receives `&mut accumulator` plus each owned item.
+
+All these terminals preserve first-seen key order. `expected_groups(n)` supplies
+a capacity hint, and `with_hasher(builder)` selects the `BuildHasher` for
+owned-result terminals. For example:
+
+```rust
+use rivora::Query;
+
+let counts = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+    .group_by(|item| item.0)
+    .expected_groups(2)
+    .count();
+assert_eq!(counts, vec![("red", 2), ("blue", 1)]);
+
+let totals = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+    .group_by(|item| item.0)
+    .sum(|item| item.1);
+assert_eq!(totals, vec![("red", 5), ("blue", 4)]);
+
+let folded = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+    .group_by(|item| item.0)
+    .fold(|_key| 0, |total, item| *total += item.1);
+assert_eq!(folded, vec![("red", 5), ("blue", 4)]);
+```
+
+For custom hash builders or repeated aggregations, configure the owned
+terminal's hasher or reuse a workspace:
+
+```rust
+use rivora::{GroupWorkspace, Query};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::BuildHasherDefault;
+
+type CustomBuildHasher = BuildHasherDefault<DefaultHasher>;
+
+let counts = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+    .group_by(|item| item.0)
+    .with_hasher(CustomBuildHasher::default())
+    .count();
+assert_eq!(counts, vec![("red", 2), ("blue", 1)]);
+
+let mut workspace = GroupWorkspace::<&str, usize, CustomBuildHasher>::with_hasher(
+    CustomBuildHasher::default(),
+);
+let borrowed = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+    .group_by(|item| item.0)
+    .count_with_workspace(&mut workspace);
+assert_eq!(borrowed, &[("red", 2), ("blue", 1)]);
+```
+
 `Grouped` provides:
 
 - `having(predicate)`, where the callback receives `(&key, &[items])`.
@@ -145,17 +210,36 @@ Groups retain the first-seen key order and store their items in input order.
   `(key, value)` pairs.
 - `fold_groups(initial, reducer)` / `reduce(...)` for per-group reductions.
 
-`group_fold(key_selector, initializer, reducer)` performs a one-pass reduction
-without keeping group members. The initializer creates an accumulator for
-each new key, and the reducer updates it in place, so accumulators need not
-implement `Clone`. `group_fold_with` is an alias. `aggregate_by_fold` provides
-an aggregation-oriented API with a by-value reducer.
+`group_fold(key_selector, initializer, reducer)` performs an immediate
+one-pass reduction without keeping group members. The initializer creates an
+accumulator for each new key, and the reducer updates it in place, so
+accumulators need not implement `Clone`. `group_fold_with` is an alias.
+`aggregate_by_fold` provides an aggregation-oriented API with a by-value
+reducer.
 `aggregate_by(key_selector, aggregate)` passes each complete group to its
 aggregation callback and therefore retains group members. `group_by_sorted`
 accepts already sorted input and groups adjacent equal keys without a hash
-table. `count_by` and `sum_by`
-provide grouped counts and sums. These APIs return `Vec<(K, V)>` to preserve
-first-seen key ordering rather than returning a hash map.
+table. `count_by` and `sum_by` are immediate `Query` terminals for grouped counts and
+sums. These APIs return `Vec<(K, V)>` to preserve first-seen key ordering
+rather than returning a hash map.
+
+For integer keys known to be in `0..groups`, `group_dense(groups, selector)`
+returns `Result<Grouped<usize, T>, QueryError>`. It returns an error if a
+selector produces an out-of-range key. The result contains only keys observed
+in the input, ordered by first occurrence; it does not create empty groups for
+unobserved integer keys.
+
+```rust
+use rivora::Query;
+
+let groups = Query::from(vec![(2usize, "c"), (0, "a"), (2, "d")])
+    .group_dense(4, |item| item.0)
+    .unwrap();
+assert_eq!(
+    groups.groups.iter().map(|group| group.key).collect::<Vec<_>>(),
+    vec![2, 0],
+);
+```
 
 Use `group_fold` when only a per-key accumulator is needed; it does not keep
 all group members:
@@ -184,13 +268,37 @@ Other accumulation methods:
 ## Ordering and Set Operations
 
 `order_by(selector)` and `order_by_desc(selector)` return the separate
-`Sorted<I, C>` type. Adjacent `then_by(selector)` / `then_by_desc(selector)`
-calls add stable secondary keys. Each key is computed once per item and all
-criteria are compared by one typed comparator in one stable sort. Sorting is
-deferred until consumption and materializes the sequence. `sort_unstable()`
-opts out of stability. `order_by(...).take(k)` uses selection plus a stable
-sort of the selected prefix instead of sorting the entire input; `first()`
-uses the same top-1 path.
+`Sorted<I, C>` type. Adjacent `then_by(selector)` /
+`then_by_desc(selector)` calls add stable secondary keys. Each key is computed
+once per item and all criteria are compared by one typed comparator in one
+stable sort. `order_with(compare)` starts an ordering from a comparator over
+item references; `then_with(compare)` adds a comparator criterion after
+previous criteria. Every ordering is stable by default, preserving input order
+for equal comparisons. Call `.unstable()` on a `Sorted` value to choose an
+unstable sort when equal-item order does not matter.
+
+```rust
+use rivora::Query;
+
+let result = Query::from(vec![(2, "b"), (1, "z"), (1, "a")])
+    .order_with(|left, right| left.0.cmp(&right.0))
+    .then_with(|left, right| left.1.cmp(right.1))
+    .execute();
+assert_eq!(result, vec![(1, "a"), (1, "z"), (2, "b")]);
+
+let unstable = Query::from(vec![3, 1, 2])
+    .order_by(|value| *value)
+    .unstable()
+    .execute();
+assert_eq!(unstable, vec![1, 2, 3]);
+```
+
+Ordering is deferred until consumption and normally materializes the sequence.
+`order_by(...).take(k)` uses a bounded selection heap retaining at most `k`
+items, then sorts the selected prefix: for `k > 0`, expected O(n log k + k log k)
+time and O(k) retained selection storage. `Sorted::first()` scans the input once,
+retaining only the current best item and its key (O(n) comparisons, O(1)
+retained item storage); it does not fully sort the input.
 
 Set operations accept selectors for the left and right item types:
 
@@ -218,7 +326,12 @@ return unique left-side items in their original order.
 - `window(size, step)` produces full-size windows. Both values must be
   positive; invalid sizes return `QueryError::InvalidWindowSize`.
 - `exists`, `first`, and `last` return `bool` / `Option<T>` and consume the
-  query. `count` returns the number of results.
+  query. `count` returns the number of results. `first()` on an ordinary
+  `Query` reads only the first source item; on `Sorted`, it finds the minimum
+  according to the ordering in a linear scan instead of sorting.
+- `GroupQuery` is a separate deferred grouping builder. Its `count`,
+  `sum(value_fn)`, `fold(initializer, reducer)`, and `collect` methods are
+  grouping terminals, not ordinary `Query` terminals.
 - `sum` returns `Option<T>` for `T: Copy + Add + Default`; an empty query
   returns `None`. `mean` / `average` return `Option<f64>`.
 - `min`, `max`, `min_by`, and `max_by` return `Option<T>`.
@@ -255,14 +368,18 @@ operations are important boundaries:
 
 | Operation | Behavior when consumed |
 |---|---|
-| `order_by` / `then_by` | Collects `(item, cached keys)` and stably sorts once; O(n log n) comparisons, O(n) materialization |
-| `order_by(...).take(k)` / `first()` | Collects and selects top-k, then stably sorts the prefix; expected O(n + k log k), O(n) materialization |
+| `order_by` / `then_by` / `order_with` / `then_with` | Collects `(item, cached keys)` and sorts once; stable by default, O(n log n) comparisons and O(n) materialization |
+| `order_by(...).take(k)` | Bounded top-k selection and prefix sort; expected O(n log k + k log k) time, O(k) retained selection storage |
+| `Sorted::first()` | Linear scan for the best item; O(n) comparisons and O(1) retained item storage |
 | Equi-join | Builds a flat right-side hash index; streams left and matching output; O(L + R + matches), O(R) index |
 | `inner_join_index` | Reuses a caller-built flat index and yields borrowed matches; O(L + matches), no per-probe heap allocation |
 | Cross join | Buffers right rows, streams L×R results; O(R) buffering, output-sized only if caller collects |
 | Full/right join | Materializes the indexed side and match tracking; emits results lazily |
-| `group_by` | Immediately consumes the query and returns ordered `Grouped<K, T>` |
-| `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | One pass; O(unique keys) lookup/result storage |
+| `group_by` | Returns a deferred `GroupQuery`; terminal calls consume input |
+| `GroupQuery::{count, sum, fold}` | One pass; O(unique keys) lookup/result storage |
+| `GroupQuery::collect` | Materializes ordered groups and all group members |
+| `group_dense` | Immediately groups observed in-range keys; returns `Result`, first-seen order |
+| `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | Immediate one-pass `Query` terminals; O(unique keys) lookup/result storage |
 | `window` | Collects the complete source and allocates copied windows on first output pull |
 | Slice windows/chunks | Borrowed slice views; no per-window item copies |
 | `partition`, terminals | Consume input; `partition` allocates result vectors |
@@ -285,10 +402,12 @@ the operations with hand-written iterator baselines and are calibration
 reports, not absolute latency gates or pass/fail performance assertions.
 
 Sorting is deferred until the sorted query is consumed. Thus
-`order_by(...).take(3)` performs top-k selection, while
+`order_by(...).take(3)` performs bounded top-k selection, while
 `take(3).order_by(...)` sorts only the first three items. If an operation is an
-early-exit terminal such as `first` or `exists`, it can stop pulling a lazy
-source once its answer is known.
+early-exit terminal such as ordinary `Query::first()` or `exists`, it can stop
+pulling a lazy source once its answer is known. In contrast,
+`Sorted::first()` must scan the complete input to identify the best item, but
+does so without materializing or sorting it.
 
 ## Type and Error Constraints
 
@@ -300,5 +419,6 @@ source once its answer is known.
   exception.
 - Invalid `window` and `chunk` dimensions return `QueryError`; they do not
   panic. `QueryError` is an exhaustive public enum, so downstream exhaustive
-  matches must handle both variants.
+  matches must handle `InvalidWindowSize`, `InvalidChunkSize`, and
+  `GroupKeyOutOfRange`.
 

@@ -80,6 +80,7 @@ impl<K, T> Grouped<K, T> {
 pub enum QueryError {
     InvalidWindowSize { size: usize, step: usize },
     InvalidChunkSize { size: usize },
+    GroupKeyOutOfRange { key: usize, groups: usize },
 }
 
 impl fmt::Display for QueryError {
@@ -92,6 +93,10 @@ impl fmt::Display for QueryError {
             QueryError::InvalidChunkSize { size } => {
                 write!(formatter, "chunk size must be positive (size={size})")
             }
+            QueryError::GroupKeyOutOfRange { key, groups } => write!(
+                formatter,
+                "dense group key must be less than group count (key={key}, groups={groups})"
+            ),
         }
     }
 }
@@ -103,17 +108,74 @@ pub struct Query<I: Iterator> {
     pub(crate) source: I,
 }
 
-/// A query with stable ordering applied when consumed.
+/// A deferred grouping builder returned by [`Query::group_by`].
+///
+/// The source is consumed only when a terminal such as [`collect`](Self::collect),
+/// [`count`](Self::count), [`sum`](Self::sum), or [`fold`](Self::fold) is called.
+/// Terminals preserve the first-seen order of observed keys. Use
+/// [`expected_groups`](Self::expected_groups) to provide a reservation hint and
+/// [`with_hasher`](Self::with_hasher) to configure the hasher used by owned
+/// result terminals.
+///
+/// ```
+/// use rivora::{GroupWorkspace, Query};
+/// use std::collections::hash_map::DefaultHasher;
+/// use std::hash::BuildHasherDefault;
+///
+/// type CustomBuildHasher = BuildHasherDefault<DefaultHasher>;
+///
+/// let counts = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+///     .group_by(|item| item.0)
+///     .expected_groups(2)
+///     .with_hasher(CustomBuildHasher::default())
+///     .count();
+/// assert_eq!(counts, vec![("red", 2), ("blue", 1)]);
+///
+/// let totals = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+///     .group_by(|item| item.0)
+///     .sum(|item| item.1);
+/// assert_eq!(totals, vec![("red", 5), ("blue", 4)]);
+///
+/// let folded = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+///     .group_by(|item| item.0)
+///     .fold(|_key| 0, |total, item| *total += item.1);
+/// assert_eq!(folded, vec![("red", 5), ("blue", 4)]);
+///
+/// let mut workspace = GroupWorkspace::<&str, usize>::new();
+/// let borrowed = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
+///     .group_by(|item| item.0)
+///     .count_with_workspace(&mut workspace);
+/// assert_eq!(borrowed, &[("red", 2), ("blue", 1)]);
+/// ```
+pub struct GroupQuery<I: Iterator, K, F, S = std::collections::hash_map::RandomState> {
+    pub(crate) source: I,
+    pub(crate) key: F,
+    pub(crate) expected_groups: Option<usize>,
+    pub(crate) hasher: S,
+    pub(crate) marker: std::marker::PhantomData<fn() -> K>,
+}
+
+/// A query with deferred ordering, stable by default.
+///
+/// Consume it with a terminal or iterator operation. Call [`unstable`](Self::unstable)
+/// to opt out of stable ordering for equal comparisons.
 pub struct Sorted<I: Iterator, C> {
     pub(crate) source: I,
     pub(crate) sorter: C,
+    pub(crate) stable: bool,
 }
 
 #[doc(hidden)]
 pub trait KeyedSort<T> {
     type Key;
     fn key(&mut self, item: &T) -> Self::Key;
-    fn compare(&self, left: &Self::Key, right: &Self::Key) -> Ordering;
+    fn compare(
+        &mut self,
+        left_item: &T,
+        left: &Self::Key,
+        right_item: &T,
+        right: &Self::Key,
+    ) -> Ordering;
     fn criteria_count(&self) -> usize {
         1
     }
@@ -124,14 +186,16 @@ pub struct SortedIter<I: Iterator, C: KeyedSort<I::Item>> {
     source: Option<I>,
     sorter: Option<C>,
     sorted: Option<std::vec::IntoIter<(I::Item, C::Key)>>,
+    stable: bool,
 }
 
 impl<I: Iterator, C: KeyedSort<I::Item>> SortedIter<I, C> {
-    fn new(source: I, sorter: C) -> Self {
+    fn new(source: I, sorter: C, stable: bool) -> Self {
         Self {
             source: Some(source),
             sorter: Some(sorter),
             sorted: None,
+            stable,
         }
     }
 
@@ -148,7 +212,15 @@ impl<I: Iterator, C: KeyedSort<I::Item>> SortedIter<I, C> {
                 (item, key)
             })
             .collect();
-        keyed.sort_by(|(_, left), (_, right)| sorter.compare(left, right));
+        if self.stable {
+            keyed.sort_by(|(left_item, left), (right_item, right)| {
+                sorter.compare(left_item, left, right_item, right)
+            });
+        } else {
+            keyed.sort_unstable_by(|(left_item, left), (right_item, right)| {
+                sorter.compare(left_item, left, right_item, right)
+            });
+        }
         self.sorted = Some(keyed.into_iter());
         self.source = None;
         self.sorter = None;
@@ -256,7 +328,7 @@ where
     }
 
     fn sorted_iter(self) -> SortedIter<I, C> {
-        SortedIter::new(self.source, self.sorter)
+        SortedIter::new(self.source, self.sorter, self.stable)
     }
 
     pub fn execute(self) -> Vec<I::Item> {
@@ -284,9 +356,19 @@ where
             let key = sorter.key(&item);
             (item, key)
         }));
-        workspace
-            .entries
-            .sort_by(|(_, left), (_, right)| sorter.compare(left, right));
+        if self.stable {
+            workspace
+                .entries
+                .sort_by(|(left_item, left), (right_item, right)| {
+                    sorter.compare(left_item, left, right_item, right)
+                });
+        } else {
+            workspace
+                .entries
+                .sort_unstable_by(|(left_item, left), (right_item, right)| {
+                    sorter.compare(left_item, left, right_item, right)
+                });
+        }
         output.extend(workspace.entries.drain(..).map(|(item, _)| item));
     }
 
@@ -307,7 +389,11 @@ where
 
     pub fn explain(&self) -> QueryExplanation {
         QueryExplanation {
-            mode: "stable-sort",
+            mode: if self.stable {
+                "stable-sort"
+            } else {
+                "unstable-sort"
+            },
             sort_criteria: self.sorter.criteria_count(),
         }
     }

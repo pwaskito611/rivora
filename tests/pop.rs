@@ -292,7 +292,7 @@ fn top_k_sort_is_stable_and_cached_keys_are_once_per_item() {
     assert_eq!(
         Query::from([4, 1, 3, 2])
             .order_by(|n| *n)
-            .sort_unstable()
+            .unstable()
             .execute(),
         [1, 2, 3, 4]
     );

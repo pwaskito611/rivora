@@ -9,6 +9,7 @@ mod query;
 
 pub use pipeline::{ApplyRules, Rejected, RuleChain, Sink, StageStats, Trace, Validator};
 pub use query::{
-    Either, Group, GroupWorkspace, Grouped, JoinIndex, KeyedSort, OrderBy, Profile, Query,
-    QueryError, QueryExplanation, SortWorkspace, Sorted, SortedIter, ThenBy,
+    Either, Group, GroupQuery, GroupWorkspace, Grouped, JoinIndex, KeyedSort, OrderBy, OrderWith,
+    Profile, Query, QueryError, QueryExplanation, SortWorkspace, Sorted, SortedIter, ThenBy,
+    ThenWith,
 };

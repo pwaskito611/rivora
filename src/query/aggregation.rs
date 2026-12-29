@@ -21,8 +21,9 @@ impl<I: Iterator> Query<I> {
         RF: FnMut(&mut A, I::Item),
     {
         let (lower, _) = self.source.size_hint();
-        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(lower);
-        let mut out: Vec<(K, A)> = Vec::with_capacity(lower);
+        let reserve = lower.min(1024);
+        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(reserve);
+        let mut out: Vec<(K, A)> = Vec::with_capacity(reserve);
         for item in self.source {
             let group_key = key(&item);
             let position = if let Some(position) = lookup.get(&group_key).copied() {
@@ -68,7 +69,7 @@ impl<I: Iterator> Query<I> {
     {
         workspace.clear();
         let (lower, _) = self.source.size_hint();
-        workspace.reserve(lower);
+        workspace.reserve(lower.min(1024));
         for item in self.source {
             let group_key = key(&item);
             let position = if let Some(position) = workspace.lookup.get(&group_key).copied() {
@@ -108,8 +109,9 @@ impl<I: Iterator> Query<I> {
         RF: FnMut(A, &I::Item) -> A,
     {
         let (lower, _) = self.source.size_hint();
-        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(lower);
-        let mut out: Vec<(K, Option<A>)> = Vec::with_capacity(lower);
+        let reserve = lower.min(1024);
+        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(reserve);
+        let mut out: Vec<(K, Option<A>)> = Vec::with_capacity(reserve);
         for item in self.source {
             let group_key = key(&item);
             if let Some(&position) = lookup.get(&group_key) {
@@ -264,8 +266,9 @@ impl<I: Iterator> Query<I> {
         F: FnMut(&I::Item) -> K,
     {
         let (lower, _) = self.source.size_hint();
-        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(lower);
-        let mut out: Vec<(K, usize)> = Vec::with_capacity(lower);
+        let reserve = lower.min(1024);
+        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(reserve);
+        let mut out: Vec<(K, usize)> = Vec::with_capacity(reserve);
         for item in self.source {
             let k = key(&item);
             if let Some(i) = lookup.get(&k).copied() {
@@ -286,8 +289,9 @@ impl<I: Iterator> Query<I> {
         VF: FnMut(&I::Item) -> V,
     {
         let (lower, _) = self.source.size_hint();
-        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(lower);
-        let mut out: Vec<(K, V)> = Vec::with_capacity(lower);
+        let reserve = lower.min(1024);
+        let mut lookup: HashMap<K, usize> = HashMap::with_capacity(reserve);
+        let mut out: Vec<(K, V)> = Vec::with_capacity(reserve);
         for item in self.source {
             let k = key(&item);
             let v = value(&item);

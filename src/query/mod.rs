@@ -14,9 +14,9 @@ mod workspace;
 mod tests;
 
 pub use core::{
-    Either, Group, Grouped, KeyedSort, Profile, Query, QueryError, QueryExplanation, Sorted,
-    SortedIter,
+    Either, Group, GroupQuery, Grouped, KeyedSort, Profile, Query, QueryError, QueryExplanation,
+    Sorted, SortedIter,
 };
 pub use joining::JoinIndex;
-pub use sorting::{OrderBy, ThenBy};
+pub use sorting::{OrderBy, OrderWith, ThenBy, ThenWith};
 pub use workspace::{GroupWorkspace, SortWorkspace};
