@@ -42,10 +42,9 @@ collecting output necessarily allocates unless the caller reuses storage with
 | `group_by` | Returns deferred `GroupQuery`; a terminal consumes the source | Depends on terminal; grouping is expected O(n) |
 | `GroupQuery::collect` | Materializes groups and their members on terminal call | Expected O(n), O(n) items plus key lookup |
 | `GroupQuery::{count, sum, fold}` | One-pass ordered keyed reduction on terminal call | Expected O(n), O(unique keys) lookup/result storage |
+| GroupQuery workspace terminals | One-pass reduction into reusable workspace; returns borrowed ordered results | Expected O(n), workspace capacity retained between calls |
 | `group_dense` | Immediate checked grouping of observed integer keys | O(n + groups), O(groups + observed keys/items) |
 | `group_by_sorted` | Immediate adjacent-key grouping | O(n), O(n) result storage; no hash lookup |
-| `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | One-pass keyed reduction | Expected O(n), O(unique keys) |
-| `aggregate_by` | Materializes members before callback | Expected O(n), O(n) group rows |
 | `distinct` / `distinct_by` | Lazy output; retains seen keys | Expected O(n), O(unique keys) |
 | `union` | Left-first lazy output; retains seen keys | Expected O(L + R), O(unique keys) |
 | `intersect` / `except` | Materialize right key set on first pull | Expected O(L + R), O(right keys + seen left keys) |
@@ -94,19 +93,18 @@ side and match state, not the complete joined output.
 Hash-based groups and sets preserve first-seen ordering through a vector plus
 key-to-position lookup. `group_by` returns a deferred `GroupQuery` whose
 `collect`, `count`, `sum`, and `fold` terminals consume the source.
-`expected_groups` controls the reservation hint; `with_hasher` selects the
-hasher for owned-result terminals. Workspace terminals borrow their ordered
-results and use the workspace's hasher. `group_dense` validates integer keys,
-includes only observed keys, and retains first-seen order.
-`group_by_sorted` avoids hashing when callers guarantee equal keys are
-adjacent. `group_fold` creates each accumulator through an initializer and
-updates it in place, requiring no accumulator clones; `group_fold_with` is an
-alias. `scan` emits the initial accumulator and then clones only the value
-required for each owned output.
-
-`aggregate_by` receives each complete group as a slice and therefore keeps
-group members. `aggregate_by_fold` is the streaming alternative for
-incremental reducers.
+All owned-result terminals preserve first-seen key order. `expected_groups`
+controls the reservation hint; `with_hasher` selects the hasher for
+owned-result terminals. Workspace terminals borrow their ordered results and
+use the workspace's hasher; `count_with_workspace`, `sum_with_workspace`, and
+`fold_with_workspace` are methods on `GroupQuery`. `group_dense` validates
+integer keys, includes only observed keys, and retains first-seen order.
+`group_by_sorted` avoids hashing when callers guarantee that equal keys are
+adjacent, and does not sort its input. Use `GroupQuery::fold` for an
+incremental per-key reducer without retaining members, or `collect` and
+`Grouped` when aggregation needs each group's complete item slice. `scan`
+emits the initial accumulator and then clones only the value required for each
+owned output.
 
 ## Errors and inspection
 

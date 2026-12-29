@@ -42,11 +42,9 @@ fn hot_paths(c: &mut Criterion) {
 
     c.bench_function("group/rivora", |b| {
         b.iter(|| {
-            Query::from(black_box(values.iter().copied())).group_fold(
-                |n| n % 64,
-                |_| 0usize,
-                |total, n| *total += n,
-            )
+            Query::from(black_box(values.iter().copied()))
+                .group_by(|n| n % 64)
+                .fold(|_| 0usize, |total, n| *total += n)
         })
     });
     c.bench_function("group/iterators", |b| {

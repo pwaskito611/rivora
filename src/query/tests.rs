@@ -323,7 +323,9 @@ fn membership_and_grouped_reductions() {
         .execute();
     assert_eq!(out, vec![("a", 2), ("a", 4)]);
 
-    let folded = Query::from(items).group_fold(|item| item.0, |_| 0, |acc, item| *acc += item.1);
+    let folded = Query::from(items)
+        .group_by(|item| item.0)
+        .fold(|_| 0, |acc, item| *acc += item.1);
     assert_eq!(folded, vec![("a", 6), ("b", 3)]);
 
     let groups = Query::from(vec![1, 2, 3, 4])

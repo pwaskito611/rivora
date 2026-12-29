@@ -7,6 +7,12 @@
 | Before 0.2.0 | In 0.2.0 |
 |---|---|
 | `group_by(key)` immediately returned `Grouped<K, T>` | `group_by(key)` returns a deferred `GroupQuery`; call `.collect()` to materialize groups, or use `.count()`, `.sum(value_fn)`, or `.fold(initializer, reducer)` for an aggregate |
+| `count_by(key)` | Use `group_by(key).count()` |
+| `sum_by(key, value)` | Use `group_by(key).sum(value)` |
+| `group_fold(key, initializer, reducer)` / `group_fold_with(...)` | Use `group_by(key).fold(initializer, reducer)`; the initializer receives `&key`, and the reducer updates `&mut accumulator` in place |
+| `group_fold_with_workspace(workspace, key, initializer, reducer)` | Use `group_by(key).fold_with_workspace(&mut workspace, initializer, reducer)`; the initializer now receives `&key`, so a former `|| initial` becomes `|_| initial`, and the result borrows the workspace |
+| `aggregate_by(key, aggregate)` | Use `group_by(key).collect().map_values(aggregate)`; the callback receives `(&key, &[items])` from `Grouped` |
+| `aggregate_by_fold(key, initial, reducer)` | Use `group_by(key).fold(initializer, reducer)` after rewriting the reducer as `FnMut(&mut A, T)`; the initializer creates each key's accumulator. To reuse one `initial` value, clone it per key with `|_| initial.clone()`, retaining the old `A: Clone` requirement |
 | `Sorted::sort_unstable()` consumed the sorted builder and returned a query | Use `.unstable()` on the `Sorted` builder to select unstable ordering, then consume it with `.execute()`, `.execute_lazy()`, `.take(k)`, or another supported operation |
 | `Query::order_by_cached` / `Query::sort_by` aliases | Use `Query::order_by` |
 | `Sorted::order_by`, `Sorted::order_by_cached`, `Sorted::sort_by`, and `Sorted::then_by_cached` aliases | Use `Sorted::then_by` |

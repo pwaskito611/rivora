@@ -25,7 +25,7 @@ assert_eq!(values, vec![20, 40]);
 | Match keys and ranges | `where_in`, `where_not_in`, `where_in_values`, `where_not_in_values`, `bounds`, `where_between` |
 | Bound and inspect items | `take`, `limit`, `drop`, `offset`, `take_while`, `skip_while`, `distinct`, `distinct_by`, `tap` |
 | Join sources | `JoinIndex`, `inner_join` (`join` alias), `inner_join_index`, `left_join`, `right_join`, `full_join`, `semi_join`, `anti_join`, `cross_join`; `_with` variants accept a combiner |
-| Group and aggregate | Deferred `group_by` → `GroupQuery::{collect, count, sum, fold}`, `expected_groups`, `with_hasher`, workspace terminals; `group_dense`, `group_by_sorted`, `group_fold`, `aggregate_by`, `aggregate_by_fold`, `count_by`, `sum_by` |
+| Group and aggregate | Deferred `group_by` → `GroupQuery::{collect, count, sum, fold}`, `expected_groups`, `with_hasher`, workspace terminals; `group_dense`, `group_by_sorted` |
 | Order | `order_by`, `order_by_desc`, `order_with`, `then_by`, `then_by_desc`, `then_with`, `.unstable()` |
 | Set operations | `union`, `union_all`, `intersect`, `except` |
 | Pair and batch | `zip`, `zip_with`, `window`, `Query::slice_windows`, `Query::slice_chunks` |
@@ -46,7 +46,6 @@ result with a final-output count and elapsed time).
 `count_with_workspace`, `sum_with_workspace`, and `fold_with_workspace`
 terminals reuse a `GroupWorkspace` and return a borrowed, first-seen-ordered
 slice; workspace-backed operations use the workspace's hasher.
-`group_fold_with_workspace` is the corresponding `Query` terminal.
 `Sorted::execute_with_workspace` reuses cached-key storage and appends sorted
 items into a caller-owned vector. `JoinIndex::clear` and `reserve` support
 rebuilding a reusable index. `JoinIndex::with_hasher` and
@@ -210,18 +209,27 @@ assert_eq!(borrowed, &[("red", 2), ("blue", 1)]);
   `(key, value)` pairs.
 - `fold_groups(initial, reducer)` / `reduce(...)` for per-group reductions.
 
-`group_fold(key_selector, initializer, reducer)` performs an immediate
-one-pass reduction without keeping group members. The initializer creates an
-accumulator for each new key, and the reducer updates it in place, so
-accumulators need not implement `Clone`. `group_fold_with` is an alias.
-`aggregate_by_fold` provides an aggregation-oriented API with a by-value
-reducer.
-`aggregate_by(key_selector, aggregate)` passes each complete group to its
-aggregation callback and therefore retains group members. `group_by_sorted`
-accepts already sorted input and groups adjacent equal keys without a hash
-table. `count_by` and `sum_by` are immediate `Query` terminals for grouped counts and
-sums. These APIs return `Vec<(K, V)>` to preserve first-seen key ordering
-rather than returning a hash map.
+`group_by_sorted` accepts input already sorted by the selected key and groups
+adjacent equal keys without a hash table. It returns `Vec<(K, Vec<T>)>` in
+adjacent/first-seen order; it does not sort the input itself.
+
+The former `count_by` and `sum_by` terminals migrate to
+`group_by(selector).count()` and `group_by(selector).sum(value_selector)`.
+Use `group_by(selector).fold(initializer, reducer)` for an in-place per-key
+accumulator; it updates each accumulator by mutable reference and does not
+retain group members. For an aggregation that needs every item in a group,
+call `.collect()` to obtain `Grouped`, then use `Grouped::map_values` (or
+`project`) with a callback over each group's item slice. The former
+`aggregate_by` therefore maps to `.collect().map_values(...)`. The removed
+`aggregate_by_fold` reducer took and returned an accumulator by value; migrate
+to `GroupQuery::fold` with a reducer of type `FnMut(&mut A, T)`. If one initial
+value is reused for every key, clone it in the initializer (`|_| initial.clone()`),
+which retains the `Clone` requirement. The former `group_fold` and
+`group_fold_with` map to `GroupQuery::fold`. For
+`group_fold_with_workspace`, use
+`group_by(key).fold_with_workspace(&mut workspace, initializer, reducer)`;
+the initializer now receives `&key`, so a former `|| initial` becomes
+`|_| initial`. This terminal returns a borrowed result slice.
 
 For integer keys known to be in `0..groups`, `group_dense(groups, selector)`
 returns `Result<Grouped<usize, T>, QueryError>`. It returns an error if a
@@ -239,18 +247,6 @@ assert_eq!(
     groups.groups.iter().map(|group| group.key).collect::<Vec<_>>(),
     vec![2, 0],
 );
-```
-
-Use `group_fold` when only a per-key accumulator is needed; it does not keep
-all group members:
-
-```rust
-use rivora::Query;
-
-let totals = Query::from(vec![("red", 3), ("blue", 4), ("red", 2)])
-    .group_fold(|item| item.0, |_| 0, |total, item| *total += item.1);
-
-assert_eq!(totals, vec![("red", 5), ("blue", 4)]);
 ```
 
 Other accumulation methods:
@@ -379,7 +375,7 @@ operations are important boundaries:
 | `GroupQuery::{count, sum, fold}` | One pass; O(unique keys) lookup/result storage |
 | `GroupQuery::collect` | Materializes ordered groups and all group members |
 | `group_dense` | Immediately groups observed in-range keys; returns `Result`, first-seen order |
-| `group_fold`, `aggregate_by_fold`, `count_by`, `sum_by` | Immediate one-pass `Query` terminals; O(unique keys) lookup/result storage |
+| `group_by_sorted` | Immediately groups adjacent equal keys; input must already be key-sorted |
 | `window` | Collects the complete source and allocates copied windows on first output pull |
 | Slice windows/chunks | Borrowed slice views; no per-window item copies |
 | `partition`, terminals | Consume input; `partition` allocates result vectors |

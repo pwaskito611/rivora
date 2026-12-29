@@ -129,14 +129,12 @@ fn borrowed_nonclone_records_work_with_distinct_and_joins() {
 }
 
 #[test]
-fn group_fold_accepts_nonclone_accumulators() {
+fn group_query_fold_accepts_nonclone_accumulators() {
     struct Accumulator(u32);
 
-    let grouped = Query::from([(1, 2), (2, 5), (1, 3)]).group_fold(
-        |row| row.0,
-        |_| Accumulator(0),
-        |acc, row| acc.0 += row.1,
-    );
+    let grouped = Query::from([(1, 2), (2, 5), (1, 3)])
+        .group_by(|row| row.0)
+        .fold(|_| Accumulator(0), |acc, row| acc.0 += row.1);
     assert_eq!(
         grouped
             .into_iter()
@@ -208,7 +206,8 @@ fn sorted_queries_keep_operator_surface_and_sort_before_stages() {
 
     let grouped = Query::from([("b", 2), ("a", 1), ("b", 3)])
         .order_by(|row| row.0)
-        .group_fold(|row| row.0, |_| 0, |sum, row| *sum += row.1);
+        .group_by(|row| row.0)
+        .fold(|_| 0, |sum, row| *sum += row.1);
     assert_eq!(grouped, [("a", 1), ("b", 5)]);
 
     let joined = Query::from([(2, "b"), (1, "a")])
@@ -310,7 +309,9 @@ fn slice_windows_and_incremental_aggregate_work() {
         vec![&rows[0..2], &rows[2..4], &rows[4..5]]
     );
     assert_eq!(
-        Query::from(rows).aggregate_by_fold(|n| n % 2, 0, |total, n| total + n),
+        Query::from(rows)
+            .group_by(|n| n % 2)
+            .fold(|_| 0, |total, n| *total += n),
         vec![(1, 9), (0, 6)]
     );
 }
@@ -339,19 +340,46 @@ fn group_and_sort_workspaces_reuse_storage() {
     let mut groups = GroupWorkspace::<usize, usize>::new();
     assert_eq!(
         Query::from([1usize, 2, 3])
-            .group_fold_with_workspace(&mut groups, |n| n % 2, || 0, |sum, n| *sum += n)
+            .group_by(|n| n % 2)
+            .fold_with_workspace(&mut groups, |_| 0, |sum, n| *sum += n)
             .to_vec(),
         vec![(1, 4), (0, 2)]
     );
     let group_capacity = groups.capacity();
-    Query::from([2usize, 2, 2]).group_fold_with_workspace(
-        &mut groups,
-        |n| n % 2,
-        || 0,
-        |sum, n| *sum += n,
-    );
+    Query::from([2usize, 2, 2])
+        .group_by(|n| n % 2)
+        .fold_with_workspace(&mut groups, |_| 0, |sum, n| *sum += n);
     assert_eq!(groups.as_slice(), &[(0, 6)]);
     assert_eq!(groups.capacity(), group_capacity);
+
+    assert_eq!(
+        Query::from([1usize, 2, 3])
+            .group_by(|n| n % 2)
+            .count()
+            .as_slice(),
+        &[(1, 2), (0, 1)]
+    );
+    assert_eq!(
+        Query::from([1usize, 2, 3])
+            .group_by(|n| n % 2)
+            .sum(|n| *n)
+            .as_slice(),
+        &[(1, 4), (0, 2)]
+    );
+    assert_eq!(
+        Query::from([1usize, 2, 3])
+            .group_by(|n| n % 2)
+            .count_with_workspace(&mut groups)
+            .to_vec(),
+        [(1, 2), (0, 1)]
+    );
+    assert_eq!(
+        Query::from([1usize, 2, 3])
+            .group_by(|n| n % 2)
+            .sum_with_workspace(&mut groups, |n| *n)
+            .to_vec(),
+        [(1, 4), (0, 2)]
+    );
 
     let mut workspace = SortWorkspace::new();
     let mut result = Vec::with_capacity(3);

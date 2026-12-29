@@ -11,21 +11,6 @@ fn reserve_hint(lower: usize, expected_groups: Option<usize>) -> usize {
     expected_groups.unwrap_or(lower.min(DEFAULT_GROUP_RESERVE_LIMIT))
 }
 
-pub(super) fn group_source<I, K, F>(source: I, mut key: F) -> Grouped<K, I::Item>
-where
-    I: Iterator,
-    K: Hash + Eq + Clone,
-    F: FnMut(&I::Item) -> K,
-{
-    let (lower, _) = source.size_hint();
-    group_source_with_hasher(
-        source,
-        &mut key,
-        reserve_hint(lower, None),
-        std::collections::hash_map::RandomState::new(),
-    )
-}
-
 fn group_source_with_hasher<I, K, F, S>(
     source: I,
     key: &mut F,
