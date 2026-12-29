@@ -1,8 +1,9 @@
 # Rivora
 
-Rivora is a Rust library for composing typed, in-memory query pipelines over
-iterators. It provides filtering, projection, joins, grouping, and ordering
-without a database or runtime dependencies.
+Rivora is a lean, typed pipeline library for shaping and moving in-memory data
+in Rust, using a query vocabulary familiar from SQL, LINQ, and collection APIs.
+Lazy where it can be, predictable in ordering, and free of runtime dependencies.
+Pipelines you can verify at a glance.
 
 ## Set up
 
