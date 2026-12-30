@@ -5,6 +5,9 @@ in Rust, using a query vocabulary familiar from SQL, LINQ, and collection APIs.
 Lazy where it can be, predictable in ordering, and free of runtime dependencies.
 Pipelines you can verify at a glance.
 
+> **AI agents and coding assistants:** Read [AGENTS.md](AGENTS.md) before
+> exploring or changing this repository.
+
 ## Set up
 
 See the [installation guide](docs/usage/installation.md) for a local path

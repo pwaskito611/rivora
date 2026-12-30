@@ -27,6 +27,42 @@ authoritative; use the relevant guide under `docs/` for behavior and rationale.
 - Do not add SQL, persistence, reflection, or dependencies unrelated to the
   in-memory query API without an explicit requirement.
 
+## Performance-aware usage
+
+- Choose operations for the data shape, not a fixed row-count threshold.
+  Benchmark with representative item sizes, key cardinalities, and reuse
+  patterns; Rivora is not guaranteed to beat hand-written standard-library
+  code on every workload.
+- `Sorted::with_strategy(SortStrategy::CachedKey)` is for stable, single-key
+  `order_by` / `order_by_desc`. Secondary keys, custom comparators, and
+  unstable sorting use `Direct`. Treat it as an opt-in measured choice, not an
+  automatic speed guarantee. See
+  [benchmark comparisons](benches/COMPARISON.md).
+- For top-k, prefer `order_by(...).take(k)` over a full sort; use
+  `Sorted::first()` when only the best item is needed.
+- Use `group_dense` only for bounded `usize` keys, `group_by_sorted` only when
+  equal keys are already adjacent, and workspace terminals when repeated
+  aggregations can reuse capacity. Use `expected_groups` when cardinality is
+  known.
+- Use `inner_join_index` when the same right-side index is reused across
+  queries. For a simple one-pass transform, ordinary iterators may be clearer;
+  benchmark before changing code for speed alone.
+
+## Efficient agent work
+
+- Search for the relevant public method and read only its implementation,
+  focused tests, and corresponding documentation. Prefer symbol searches and
+  narrow file ranges over dumping large files into context.
+- Keep task prompts and reports scoped: state the goal, relevant paths,
+  constraints, and evidence needed. Refer to large inputs by path and inspect
+  only the relevant functions instead of copying whole files into prompts.
+- Avoid repeating searches, file reads, or successful checks without a code
+  change or a specific unresolved question. Run the smallest relevant test
+  command, then the required project checks when applicable.
+- Handle small, continuous changes directly. Delegate only substantial,
+  independent work, and request concise findings rather than duplicated
+  repository summaries.
+
 ## Lookup and verification
 
 1. Check the public API in `src/lib.rs`.
