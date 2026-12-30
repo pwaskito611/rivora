@@ -60,13 +60,13 @@ baseline:
 | 1M low-cardinality | 149.09 ms [146.76–151.75] | 148.55 ms [145.35–153.15] |
 | 1M high-cardinality | 565.85 ms [560.51–570.70] | 468.17 ms [463.01–474.01] |
 
-The results are mixed, so no new grouping strategy is introduced. Existing
-`group_dense`, `group_by_sorted`, and workspace APIs remain the specialized
-choices for their respective input/result shapes.
-
-No join strategy is exposed. The experimental bucketed-candidate variant was
-slower, and the existing `inner_join_index` API remains available for reuse of
-an in-memory index.
+On these fixtures, dense grouping beats the std baseline at 4K, is close on
+low-cardinality 1M input, and loses on high-cardinality 1M input. Choose
+`group_dense`, `group_by_sorted`, or workspace terminals based on the key and
+input shape; these measurements do not show one grouping path winning in all
+cases. The tested bucketed join candidate did not beat the current join path.
+For repeated joins against the same right-side rows, `inner_join_index` can
+amortize index construction.
 
 ## Workload details and caveats
 

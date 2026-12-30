@@ -16,11 +16,9 @@ All runtime code uses the standard library.
 Ordinary operators compose concrete iterator adaptors and return
 `Query<impl Iterator<...>>`; they do not allocate or box pipeline stages.
 `Sorted<I, C>` is separate from `Query<I>` so unsorted queries carry no sort
-state. Exported `SortStrategy::{Direct, CachedKey}` controls the sorted
-execution strategy. `CachedKey` uses a stable std cached-key sort for a simple
-single-key `order_by`/`order_by_desc`; secondary keys, custom comparators,
-and unstable mode use `Direct`. Eligible key selectors are invoked once per
-item, including singleton inputs.
+state. Exported `SortStrategy::{Direct, CachedKey}` controls full-sort execution.
+`CachedKey` specializes stable single-key ordering; unsupported sorter shapes
+and unstable sorts use `Direct`.
 
 ## Laziness, materialization, and costs
 
@@ -71,11 +69,12 @@ compare item references directly, while key-based criteria cache each selected
 key once. `.unstable()` selects an unstable full sort or top-k prefix sort when
 equal-key order is irrelevant.
 
-`Sorted::with_strategy` accepts exported `SortStrategy::Direct` or
-`SortStrategy::CachedKey`. `CachedKey` provides a stable std cached-key sort
-for simple single-key `order_by`/`order_by_desc`; secondary criteria, custom
-comparators, and unstable mode fall back to `Direct`. In the cached-key path,
-the key selector is called once per item, including singleton inputs.
+`Sorted::with_strategy` accepts `SortStrategy::Direct` or
+`SortStrategy::CachedKey`. The latter uses the standard library's stable
+cached-key sort for a single `order_by` or `order_by_desc` criterion.
+Secondary criteria and custom comparators fall back to `Direct`; unstable
+sorting also uses `Direct`. The selector is still called once per item,
+including for a singleton input.
 
 `take(k)` on `Sorted` uses a bounded selection heap, retaining at most `k`
 items and their cached keys before sorting the selected prefix. `first()` on
@@ -88,13 +87,6 @@ caller vector without allocating when capacity suffices. `with_hasher` allows
 a caller-supplied `BuildHasher`; the index can be cleared and reused.
 `GroupWorkspace` and `SortWorkspace` retain allocation capacity for repeated
 keyed reductions and sorted materializations.
-
-Dense grouping remains an existing specialized API; `group_dense` and
-`group_by_sorted`, plus grouping workspaces, cover concrete integer-range,
-sorted-adjacent, and reusable-result cases. There is no additional grouping
-strategy API. No join strategy is exposed: experimental bucketed candidates
-did not improve the join path, while `inner_join_index` remains available for
-reusable in-memory index probes.
 
 The ordinary join methods preserve their owned output shape and clone matched
 items when needed for multiple matches. If an iterator yields references, the

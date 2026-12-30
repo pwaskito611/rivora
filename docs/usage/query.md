@@ -120,9 +120,6 @@ non-`Clone` records can be joined through borrowed iterators.
 Cross join buffers its right side and streams output. Full join buffers the
 right rows and match state but streams joined output.
 
-No join strategy is exposed. A bucketed candidate was slower experimentally;
-use `inner_join_index` when the indexed rows should be reused across probes.
-
 An equi-join returns every matching pair. Duplicate keys therefore produce a
 cartesian product for that key, with left input order first and right input
 order within each left item:
@@ -216,10 +213,12 @@ assert_eq!(borrowed, &[("red", 2), ("blue", 1)]);
 adjacent equal keys without a hash table. It returns `Vec<(K, Vec<T>)>` in
 adjacent/first-seen order; it does not sort the input itself.
 
-Grouping has no separate strategy selector. The existing `group_dense`,
-`group_by_sorted`, and grouping workspace APIs cover specialized dense,
-adjacent-key, and reusable-result cases; measured grouping results are not
-consistently faster across workloads, so no new grouping strategy is exposed.
+Choose a grouping operation to match the input:
+
+- Use `group_by` for general `Hash + Eq` keys.
+- Use `group_dense` when keys are `usize` values within a known range.
+- Use `group_by_sorted` when equal keys are already adjacent in the input.
+- Use workspace terminals when repeating aggregations and reusing capacity.
 
 The former `count_by` and `sum_by` terminals migrate to
 `group_by(selector).count()` and `group_by(selector).sum(value_selector)`.
@@ -281,12 +280,11 @@ previous criteria. Every ordering is stable by default, preserving input order
 for equal comparisons. Call `.unstable()` on a `Sorted` value to choose an
 unstable sort when equal-item order does not matter.
 
-Use `Sorted::with_strategy(SortStrategy::CachedKey)` for a stable std
-cached-key sort fast path on a simple single-key `order_by` or `order_by_desc`.
-`SortStrategy::Direct` selects the direct comparator path. Other sorter shapes,
-including secondary keys and custom comparators, and unstable mode fall back
-to `Direct`. For an eligible stable sort, the key selector is invoked once per
-item, including a singleton.
+`Sorted::with_strategy` selects the full-sort path. `Direct` is the default;
+`CachedKey` uses the standard library's stable cached-key sort for a single
+`order_by` or `order_by_desc` criterion. Secondary keys, custom comparators,
+and unstable sorts use `Direct`. Both paths preserve the key-selector
+once-per-item behavior, including for a single item.
 
 ```rust
 use rivora::{Query, SortStrategy};
