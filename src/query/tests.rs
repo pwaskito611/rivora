@@ -251,6 +251,146 @@ fn custom_sort_comparators_and_unstable_mode() {
 }
 
 #[test]
+fn cached_key_sort_preserves_stability_and_workspace_output() {
+    let rows = vec![(2, 'a'), (1, 'x'), (2, 'b'), (1, 'y'), (2, 'c')];
+    let expected = vec![(1, 'x'), (1, 'y'), (2, 'a'), (2, 'b'), (2, 'c')];
+
+    assert_eq!(
+        Query::from(rows.clone())
+            .order_by(|row| row.0)
+            .with_strategy(SortStrategy::CachedKey)
+            .execute(),
+        expected
+    );
+    assert_eq!(
+        Query::from(rows.clone())
+            .order_by_desc(|row| row.0)
+            .with_strategy(SortStrategy::CachedKey)
+            .execute(),
+        vec![(2, 'a'), (2, 'b'), (2, 'c'), (1, 'x'), (1, 'y')]
+    );
+    assert_eq!(
+        Query::from(rows.clone())
+            .order_by(|row| row.0)
+            .with_strategy(SortStrategy::CachedKey)
+            .execute_lazy()
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        Query::from(vec![(1, 'b'), (1, 'a'), (1, 'b')])
+            .order_by(|row| row.0)
+            .then_by(|row| row.1)
+            .with_strategy(SortStrategy::CachedKey)
+            .execute(),
+        vec![(1, 'a'), (1, 'b'), (1, 'b')]
+    );
+    let key_calls = std::cell::Cell::new(0);
+    Query::from(rows.clone())
+        .order_by(|row| {
+            key_calls.set(key_calls.get() + 1);
+            row.0
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute();
+    assert_eq!(key_calls.get(), rows.len());
+
+    let mut appended = vec![(0, 'z')];
+    Query::from(rows.clone())
+        .order_by(|row| row.0)
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_into(&mut appended);
+    assert_eq!(
+        appended,
+        [(0, 'z')]
+            .into_iter()
+            .chain(expected.clone())
+            .collect::<Vec<_>>()
+    );
+
+    let mut workspace = SortWorkspace::new();
+    let mut output = Vec::new();
+    Query::from(rows)
+        .order_by(|row| row.0)
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_with_workspace(&mut workspace, &mut output);
+    assert_eq!(output, expected);
+    let capacity = workspace.capacity();
+
+    output.clear();
+    Query::from(vec![(1, 'y'), (1, 'x')])
+        .order_by(|row| row.0)
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_with_workspace(&mut workspace, &mut output);
+    assert_eq!(output, vec![(1, 'y'), (1, 'x')]);
+    assert_eq!(workspace.capacity(), capacity);
+}
+
+#[test]
+fn cached_key_sort_calls_singleton_selector_once_for_each_terminal() {
+    use std::cell::Cell;
+
+    let calls = Cell::new(0);
+    let output = Query::from(vec![7])
+        .order_by(|value| {
+            calls.set(calls.get() + 1);
+            *value
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute();
+    assert_eq!(output, vec![7]);
+    assert_eq!(calls.get(), 1);
+
+    calls.set(0);
+    let output = Query::from(vec![7])
+        .order_by(|value| {
+            calls.set(calls.get() + 1);
+            *value
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_lazy()
+        .collect::<Vec<_>>();
+    assert_eq!(output, vec![7]);
+    assert_eq!(calls.get(), 1);
+
+    calls.set(0);
+    let mut appended = Vec::new();
+    Query::from(vec![7])
+        .order_by(|value| {
+            calls.set(calls.get() + 1);
+            *value
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_into(&mut appended);
+    assert_eq!(appended, vec![7]);
+    assert_eq!(calls.get(), 1);
+
+    calls.set(0);
+    let mut workspace = SortWorkspace::new();
+    let mut output = Vec::new();
+    Query::from(vec![7])
+        .order_by(|value| {
+            calls.set(calls.get() + 1);
+            *value
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute_with_workspace(&mut workspace, &mut output);
+    assert_eq!(output, vec![7]);
+    assert_eq!(calls.get(), 1);
+
+    calls.set(0);
+    let output = Query::from(Vec::<i32>::new())
+        .order_by(|value| {
+            calls.set(calls.get() + 1);
+            *value
+        })
+        .with_strategy(SortStrategy::CachedKey)
+        .execute();
+    assert!(output.is_empty());
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
 fn sorting_flushes_at_each_pipeline_boundary() {
     assert_eq!(
         Query::from(vec![3, 1, 2])

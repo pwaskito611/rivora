@@ -67,6 +67,72 @@ let highest = Query::from(vec![8, 2, 5, 1, 9])
 assert_eq!(highest, vec![1, 2, 5]);
 ```
 
+Pipelines can combine filtering, joins, flattening, grouping, and ranking:
+
+```rust
+use rivora::Query;
+
+struct Item {
+    qty: u64,
+    price: u64,
+}
+
+struct Order {
+    paid: bool,
+    customer_id: u64,
+    items: Vec<Item>,
+}
+
+struct Customer {
+    id: u64,
+    city: String,
+}
+
+let orders = vec![
+    Order {
+        paid: true,
+        customer_id: 1,
+        items: vec![
+            Item { qty: 2, price: 50 },
+            Item { qty: 1, price: 20 },
+        ],
+    },
+    Order {
+        paid: true,
+        customer_id: 2,
+        items: vec![Item { qty: 3, price: 30 }],
+    },
+    Order {
+        paid: false,
+        customer_id: 1,
+        items: vec![Item { qty: 1, price: 10_000 }],
+    },
+];
+let customers = vec![
+    Customer { id: 1, city: "Oslo".to_owned() },
+    Customer { id: 2, city: "Bergen".to_owned() },
+];
+
+let totals = Query::from(orders)
+    .where_(|o| o.paid)
+    .inner_join(customers, |o| o.customer_id, |c| c.id)
+    .flat_map(|(o, c)| {
+        o.items
+            .into_iter()
+            .map(move |i| (c.city.clone(), i.qty * i.price))
+    })
+    .group_by(|line| line.0.clone())
+    .sum(|line| line.1);
+
+let top = Query::from(totals)
+    .order_by_desc(|row| row.1)
+    .then_by(|row| row.0.clone())
+    .take(3)
+    .execute();
+
+assert_eq!(top, vec![("Oslo".to_owned(), 120), ("Bergen".to_owned(), 90)]);
+```
+
 ## How pipelines behave
 
 - Queries are **single-use**: chaining and terminals consume the builder.

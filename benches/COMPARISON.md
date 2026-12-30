@@ -24,6 +24,50 @@ Values are Criterion's reported point estimate, followed by its interval. The ra
 | Top 128 | 116.85 µs [115.13–118.92] | 52.73 µs [51.81–54.54] | 2.22× | 26.55 ms [25.80–27.24] | 37.95 ms [37.18–38.90] | 0.70× |
 | Distinct, 4,096 keys | 283.24 µs [270.71–308.48] | 213.21 µs [212.05–215.60] | 1.33× | 35.67 ms [35.01–36.51] | 38.39 ms [36.22–41.90] | 0.93× |
 
+## Follow-up exploratory measurements
+
+These measurements are exploratory and came from a different session/harness
+context than the historical table above. The final combined sorting run used
+20 samples, a 0.5 s warmup, and a 2 s measurement period. Dense-grouping and
+sorting measurements below are separate exploratory runs, not a single
+repeatable benchmark series.
+
+### Sorting
+
+| Workload | Rivora Direct | Rivora CachedKey | std `sort_by_cached_key` |
+|---|---:|---:|---:|
+| 4K sort | 1.0595 ms [1.0431–1.0751] | 327.93 µs [317.49–340.50] | 311.20 µs [307.81–316.14] |
+| 1M sort | 929.41 ms [923.39–935.18] | 288.66 ms [281.71–295.41] | 291.92 ms [288.43–295.58] |
+
+The 1M result intervals overlap. At 4K, the Rivora CachedKey interval
+[317.49–340.50 µs] and std interval [307.81–316.14 µs] are narrowly separated.
+A separate matched rerun reversed the small point-estimate difference between
+them. Cached-key sorting was faster than Direct in these runs, but this does
+not establish a guaranteed win or fixed margin.
+`SortStrategy::CachedKey` applies only to eligible stable, simple single-key
+sorting; secondary keys, custom comparators, and unstable mode use `Direct`.
+
+### Dense grouping
+
+Dense grouping is an existing API, not a new grouping strategy. Separate
+exploratory runs compared Rivora's existing dense grouping with the std
+baseline:
+
+| Workload | Rivora dense grouping | std grouping |
+|---|---:|---:|
+| 4K low-cardinality | 182.60 µs [173.91–198.94] | 207.28 µs [204.89–210.11] |
+| 4K high-cardinality | 466.59 µs [421.98–532.31] | 532.69 µs [509.08–551.86] |
+| 1M low-cardinality | 149.09 ms [146.76–151.75] | 148.55 ms [145.35–153.15] |
+| 1M high-cardinality | 565.85 ms [560.51–570.70] | 468.17 ms [463.01–474.01] |
+
+The results are mixed, so no new grouping strategy is introduced. Existing
+`group_dense`, `group_by_sorted`, and workspace APIs remain the specialized
+choices for their respective input/result shapes.
+
+No join strategy is exposed. The experimental bucketed-candidate variant was
+slower, and the existing `inner_join_index` API remains available for reuse of
+an in-memory index.
+
 ## Workload details and caveats
 
 - Filter/map keeps rows where `key % 4 == 0`, then projects `(sequence, key * 2)`.

@@ -1,5 +1,5 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use rivora::Query;
+use rivora::{Query, SortStrategy};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -140,6 +140,22 @@ fn workload_benches(c: &mut Criterion) {
                     )
                 },
             );
+            grouping.bench_function(
+                BenchmarkId::new(format!("{label}/integer/dense"), size),
+                |b| {
+                    b.iter_batched(
+                        || data.clone(),
+                        |rows| {
+                            black_box(
+                                Query::from(rows)
+                                    .group_dense(cardinality, |record| record.key as usize)
+                                    .unwrap(),
+                            );
+                        },
+                        BatchSize::LargeInput,
+                    )
+                },
+            );
 
             grouping.bench_function(
                 BenchmarkId::new(format!("{label}/string/rivora"), size),
@@ -213,6 +229,44 @@ fn workload_benches(c: &mut Criterion) {
                 |mut rows| {
                     rows.sort_by_key(|record| (record.key, record.sequence));
                     black_box(rows);
+                },
+                BatchSize::LargeInput,
+            )
+        });
+        sorting.bench_function(BenchmarkId::new("full/rivora-unstable", size), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |rows| {
+                    black_box(
+                        Query::from(rows)
+                            .order_by(|record| (record.key, record.sequence))
+                            .unstable()
+                            .execute(),
+                    );
+                },
+                BatchSize::LargeInput,
+            )
+        });
+        sorting.bench_function(BenchmarkId::new("full/std-cached-key", size), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut rows| {
+                    rows.sort_by_cached_key(|record| (record.key, record.sequence));
+                    black_box(rows);
+                },
+                BatchSize::LargeInput,
+            )
+        });
+        sorting.bench_function(BenchmarkId::new("full/rivora-cached-key", size), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |rows| {
+                    black_box(
+                        Query::from(rows)
+                            .order_by(|record| (record.key, record.sequence))
+                            .with_strategy(SortStrategy::CachedKey)
+                            .execute(),
+                    );
                 },
                 BatchSize::LargeInput,
             )

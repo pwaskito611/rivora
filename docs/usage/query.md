@@ -26,7 +26,7 @@ assert_eq!(values, vec![20, 40]);
 | Bound and inspect items | `take`, `limit`, `drop`, `offset`, `take_while`, `skip_while`, `distinct`, `distinct_by`, `tap` |
 | Join sources | `JoinIndex`, `inner_join` (`join` alias), `inner_join_index`, `left_join`, `right_join`, `full_join`, `semi_join`, `anti_join`, `cross_join`; `_with` variants accept a combiner |
 | Group and aggregate | Deferred `group_by` → `GroupQuery::{collect, count, sum, fold}`, `expected_groups`, `with_hasher`, workspace terminals; `group_dense`, `group_by_sorted` |
-| Order | `order_by`, `order_by_desc`, `order_with`, `then_by`, `then_by_desc`, `then_with`, `.unstable()` |
+| Order | `order_by`, `order_by_desc`, `order_with`, `then_by`, `then_by_desc`, `then_with`, `Sorted::with_strategy`, `SortStrategy::{Direct, CachedKey}`, `.unstable()` |
 | Set operations | `union`, `union_all`, `intersect`, `except` |
 | Pair and batch | `zip`, `zip_with`, `window`, `Query::slice_windows`, `Query::slice_chunks` |
 | Terminal results | `exists`, `first`, `last`, `count`, `sum`, `mean`, `average`, `min`, `max`, `min_by`, `max_by`, `partition` |
@@ -119,6 +119,9 @@ vector per key. Owned join APIs keep their owned outputs and may require
 non-`Clone` records can be joined through borrowed iterators.
 Cross join buffers its right side and streams output. Full join buffers the
 right rows and match state but streams joined output.
+
+No join strategy is exposed. A bucketed candidate was slower experimentally;
+use `inner_join_index` when the indexed rows should be reused across probes.
 
 An equi-join returns every matching pair. Duplicate keys therefore produce a
 cartesian product for that key, with left input order first and right input
@@ -213,6 +216,11 @@ assert_eq!(borrowed, &[("red", 2), ("blue", 1)]);
 adjacent equal keys without a hash table. It returns `Vec<(K, Vec<T>)>` in
 adjacent/first-seen order; it does not sort the input itself.
 
+Grouping has no separate strategy selector. The existing `group_dense`,
+`group_by_sorted`, and grouping workspace APIs cover specialized dense,
+adjacent-key, and reusable-result cases; measured grouping results are not
+consistently faster across workloads, so no new grouping strategy is exposed.
+
 The former `count_by` and `sum_by` terminals migrate to
 `group_by(selector).count()` and `group_by(selector).sum(value_selector)`.
 Use `group_by(selector).fold(initializer, reducer)` for an in-place per-key
@@ -273,8 +281,15 @@ previous criteria. Every ordering is stable by default, preserving input order
 for equal comparisons. Call `.unstable()` on a `Sorted` value to choose an
 unstable sort when equal-item order does not matter.
 
+Use `Sorted::with_strategy(SortStrategy::CachedKey)` for a stable std
+cached-key sort fast path on a simple single-key `order_by` or `order_by_desc`.
+`SortStrategy::Direct` selects the direct comparator path. Other sorter shapes,
+including secondary keys and custom comparators, and unstable mode fall back
+to `Direct`. For an eligible stable sort, the key selector is invoked once per
+item, including a singleton.
+
 ```rust
-use rivora::Query;
+use rivora::{Query, SortStrategy};
 
 let result = Query::from(vec![(2, "b"), (1, "z"), (1, "a")])
     .order_with(|left, right| left.0.cmp(&right.0))
@@ -287,6 +302,12 @@ let unstable = Query::from(vec![3, 1, 2])
     .unstable()
     .execute();
 assert_eq!(unstable, vec![1, 2, 3]);
+
+let cached = Query::from(vec![3, 1, 2])
+    .order_by(|value| *value)
+    .with_strategy(SortStrategy::CachedKey)
+    .execute();
+assert_eq!(cached, vec![1, 2, 3]);
 ```
 
 Ordering is deferred until consumption and normally materializes the sequence.

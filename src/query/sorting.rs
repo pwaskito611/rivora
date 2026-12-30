@@ -1,6 +1,6 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 
-use super::core::{KeyedSort, Query, Sorted};
+use super::core::{KeyedSort, Query, SortStrategy, Sorted};
 
 #[doc(hidden)]
 pub struct OrderBy<F, const DESC: bool>(F);
@@ -10,6 +10,22 @@ impl<T, K: Ord, F: FnMut(&T) -> K, const DESC: bool> KeyedSort<T> for OrderBy<F,
 
     fn key(&mut self, item: &T) -> K {
         (self.0)(item)
+    }
+
+    fn sort_items_by_key(&mut self, items: &mut Vec<T>, stable: bool) -> bool {
+        if !stable {
+            return false;
+        }
+        if items.len() == 1 {
+            let _ = (self.0)(&items[0]);
+            return true;
+        }
+        if DESC {
+            items.sort_by_cached_key(|item| Reverse((self.0)(item)));
+        } else {
+            items.sort_by_cached_key(|item| (self.0)(item));
+        }
+        true
     }
 
     fn compare(&mut self, _left_item: &T, left: &K, _right_item: &T, right: &K) -> Ordering {
@@ -127,6 +143,7 @@ impl<I: Iterator> Query<I> {
             source: self.source,
             sorter: OrderBy(key),
             stable: true,
+            strategy: SortStrategy::Direct,
         }
     }
 
@@ -140,6 +157,7 @@ impl<I: Iterator> Query<I> {
             source: self.source,
             sorter: OrderBy(key),
             stable: true,
+            strategy: SortStrategy::Direct,
         }
     }
 
@@ -168,6 +186,7 @@ impl<I: Iterator> Query<I> {
             source: self.source,
             sorter: OrderWith(compare),
             stable: true,
+            strategy: SortStrategy::Direct,
         }
     }
 }
@@ -189,6 +208,7 @@ where
                 key,
             },
             stable: self.stable,
+            strategy: self.strategy,
         }
     }
 
@@ -205,6 +225,7 @@ where
                 key,
             },
             stable: self.stable,
+            strategy: self.strategy,
         }
     }
 
@@ -220,7 +241,18 @@ where
                 compare,
             },
             stable: self.stable,
+            strategy: self.strategy,
         }
+    }
+
+    /// Select how a full sort is materialized.
+    ///
+    /// `CachedKey` uses the standard library's stable cached-key sort for a
+    /// simple `order_by` sorter. Other sorter shapes and unstable sorts use
+    /// the direct keyed sort.
+    pub fn with_strategy(mut self, strategy: SortStrategy) -> Self {
+        self.strategy = strategy;
+        self
     }
 
     /// Select unstable sorting as the materialization mode.

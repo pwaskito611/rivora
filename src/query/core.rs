@@ -163,12 +163,26 @@ pub struct Sorted<I: Iterator, C> {
     pub(crate) source: I,
     pub(crate) sorter: C,
     pub(crate) stable: bool,
+    pub(crate) strategy: SortStrategy,
+}
+
+/// Full-sort materialization strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortStrategy {
+    /// Sort cached item/key pairs directly.
+    #[default]
+    Direct,
+    /// Use the standard library's cached-key sort for a simple `order_by`.
+    CachedKey,
 }
 
 #[doc(hidden)]
 pub trait KeyedSort<T> {
     type Key;
     fn key(&mut self, item: &T) -> Self::Key;
+    fn sort_items_by_key(&mut self, _items: &mut Vec<T>, _stable: bool) -> bool {
+        false
+    }
     fn compare(
         &mut self,
         left_item: &T,
@@ -185,17 +199,24 @@ pub trait KeyedSort<T> {
 pub struct SortedIter<I: Iterator, C: KeyedSort<I::Item>> {
     source: Option<I>,
     sorter: Option<C>,
-    sorted: Option<std::vec::IntoIter<(I::Item, C::Key)>>,
+    sorted: Option<SortedOutput<I::Item, C::Key>>,
     stable: bool,
+    strategy: SortStrategy,
+}
+
+enum SortedOutput<T, K> {
+    Direct(std::vec::IntoIter<(T, K)>),
+    Items(std::vec::IntoIter<T>),
 }
 
 impl<I: Iterator, C: KeyedSort<I::Item>> SortedIter<I, C> {
-    fn new(source: I, sorter: C, stable: bool) -> Self {
+    fn new(source: I, sorter: C, stable: bool, strategy: SortStrategy) -> Self {
         Self {
             source: Some(source),
             sorter: Some(sorter),
             sorted: None,
             stable,
+            strategy,
         }
     }
 
@@ -205,25 +226,53 @@ impl<I: Iterator, C: KeyedSort<I::Item>> SortedIter<I, C> {
         }
         let source = self.source.as_mut().expect("sorted source available");
         let sorter = self.sorter.as_mut().expect("sorted comparator available");
-        let mut keyed: Vec<_> = source
-            .by_ref()
-            .map(|item| {
-                let key = sorter.key(&item);
-                (item, key)
-            })
-            .collect();
-        if self.stable {
-            keyed.sort_by(|(left_item, left), (right_item, right)| {
-                sorter.compare(left_item, left, right_item, right)
-            });
-        } else {
-            keyed.sort_unstable_by(|(left_item, left), (right_item, right)| {
-                sorter.compare(left_item, left, right_item, right)
-            });
-        }
-        self.sorted = Some(keyed.into_iter());
+        self.sorted = Some(match self.strategy {
+            SortStrategy::Direct => {
+                let mut keyed: Vec<_> = source
+                    .by_ref()
+                    .map(|item| {
+                        let key = sorter.key(&item);
+                        (item, key)
+                    })
+                    .collect();
+                sort_keyed(&mut keyed, sorter, self.stable);
+                SortedOutput::Direct(keyed.into_iter())
+            }
+            SortStrategy::CachedKey => {
+                let mut items: Vec<_> = source.by_ref().collect();
+                if sorter.sort_items_by_key(&mut items, self.stable) {
+                    SortedOutput::Items(items.into_iter())
+                } else {
+                    let mut keyed: Vec<_> = items
+                        .into_iter()
+                        .map(|item| {
+                            let key = sorter.key(&item);
+                            (item, key)
+                        })
+                        .collect();
+                    sort_keyed(&mut keyed, sorter, self.stable);
+                    SortedOutput::Direct(keyed.into_iter())
+                }
+            }
+        });
         self.source = None;
         self.sorter = None;
+    }
+}
+
+pub(crate) fn sort_keyed<T, C: KeyedSort<T>>(
+    keyed: &mut [(T, C::Key)],
+    sorter: &mut C,
+    stable: bool,
+) {
+    if stable {
+        keyed.sort_by(|(left_item, left), (right_item, right)| {
+            sorter.compare(left_item, left, right_item, right)
+        });
+    } else {
+        keyed.sort_unstable_by(|(left_item, left), (right_item, right)| {
+            sorter.compare(left_item, left, right_item, right)
+        });
     }
 }
 
@@ -232,12 +281,18 @@ impl<I: Iterator, C: KeyedSort<I::Item>> Iterator for SortedIter<I, C> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.initialize();
-        self.sorted.as_mut()?.next().map(|(item, _)| item)
+        match self.sorted.as_mut()? {
+            SortedOutput::Direct(sorted) => sorted.next().map(|(item, _)| item),
+            SortedOutput::Items(items) => items.next(),
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         if let Some(sorted) = &self.sorted {
-            sorted.size_hint()
+            match sorted {
+                SortedOutput::Direct(sorted) => sorted.size_hint(),
+                SortedOutput::Items(items) => items.size_hint(),
+            }
         } else if let Some(source) = &self.source {
             source.size_hint()
         } else {
@@ -328,13 +383,38 @@ where
     }
 
     fn sorted_iter(self) -> SortedIter<I, C> {
-        SortedIter::new(self.source, self.sorter, self.stable)
+        SortedIter::new(self.source, self.sorter, self.stable, self.strategy)
     }
 
     pub fn execute(self) -> Vec<I::Item> {
-        let lower = self.source.size_hint().0;
+        let Sorted {
+            source,
+            mut sorter,
+            stable,
+            strategy,
+        } = self;
+        let lower = source.size_hint().0;
+        if strategy == SortStrategy::CachedKey {
+            let mut items: Vec<_> = source.collect();
+            if sorter.sort_items_by_key(&mut items, stable) {
+                return items;
+            }
+
+            let mut keyed: Vec<_> = items
+                .into_iter()
+                .map(|item| {
+                    let key = sorter.key(&item);
+                    (item, key)
+                })
+                .collect();
+            sort_keyed(&mut keyed, &mut sorter, stable);
+            let mut output = Vec::with_capacity(lower);
+            output.extend(keyed.into_iter().map(|(item, _)| item));
+            return output;
+        }
+
         let mut output = Vec::with_capacity(lower);
-        output.extend(self.sorted_iter());
+        output.extend(SortedIter::new(source, sorter, stable, strategy));
         output
     }
 
@@ -349,26 +429,29 @@ where
         workspace: &mut SortWorkspace<I::Item, C::Key>,
         output: &mut Vec<I::Item>,
     ) {
-        workspace.clear();
-        workspace.reserve(self.source.size_hint().0);
+        let source = self.source;
         let mut sorter = self.sorter;
-        workspace.entries.extend(self.source.map(|item| {
-            let key = sorter.key(&item);
-            (item, key)
-        }));
-        if self.stable {
-            workspace
-                .entries
-                .sort_by(|(left_item, left), (right_item, right)| {
-                    sorter.compare(left_item, left, right_item, right)
-                });
+        let lower = source.size_hint().0;
+        output.reserve(lower);
+        workspace.clear();
+        workspace.reserve(lower);
+        if self.strategy == SortStrategy::CachedKey {
+            let mut items: Vec<_> = source.collect();
+            if sorter.sort_items_by_key(&mut items, self.stable) {
+                output.extend(items);
+                return;
+            }
+            workspace.entries.extend(items.into_iter().map(|item| {
+                let key = sorter.key(&item);
+                (item, key)
+            }));
         } else {
-            workspace
-                .entries
-                .sort_unstable_by(|(left_item, left), (right_item, right)| {
-                    sorter.compare(left_item, left, right_item, right)
-                });
+            workspace.entries.extend(source.map(|item| {
+                let key = sorter.key(&item);
+                (item, key)
+            }));
         }
+        sort_keyed(&mut workspace.entries, &mut sorter, self.stable);
         output.extend(workspace.entries.drain(..).map(|(item, _)| item));
     }
 
